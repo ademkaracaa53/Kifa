@@ -130,7 +130,7 @@ async function fetchAll() {
     sizes[f] = +r.headers.get('content-length') || 0; got[f] = 0;
     const parts = [], rd = r.body.getReader();
     for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); got[f] += value.length; report(); }
-    if (sizes[f] && !r.headers.get('content-encoding') && got[f] !== sizes[f]) throw new Error('Model eksik indi, yeniden deneyin');
+    if (f.endsWith('.onnx') && got[f] < sizes[f]) throw new Error('Model eksik indi, yeniden deneyin');
     const blob = new Blob(parts);
     if (cache) await cache.put(url, new Response(blob, { headers: { 'content-length': String(got[f]) } })).catch(() => {});   // yer yoksa yine de çalış
     return new Uint8Array(await blob.arrayBuffer());

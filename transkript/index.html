@@ -121,9 +121,11 @@ details.set[open] summary{margin-bottom:12px}
       <div class="grid">
         <label class="f">Metne çeviren motor
           <select id="engine">
-            <option value="local">Bu cihazda (internetsiz)</option>
+            <option value="nemo">Anlık · NVIDIA Nemotron (bilgisayar, önerilen)</option>
+            <option value="local">Whisper (bu cihazda)</option>
             <option value="cloud">Bulut · Cloudflare (hızlı, en doğru)</option>
           </select>
+          <span id="nemoHint" class="hint" hidden>Konuşurken yazar. İlk kullanımda ~650 MB iner; en az 4 çekirdekli bilgisayar gerekir.</span>
         </label>
         <label class="f">Konuşma dili
           <select id="lang">
@@ -217,7 +219,7 @@ details.set[open] summary{margin-bottom:12px}
       <button class="btn" id="playLast" hidden title="Whisper'a giden son konuşma parçasını dinleyin: ses net mi?">▶ Son parçayı dinle</button>
       <span id="recActions" hidden><button class="btn" id="dlAudio">Ses kaydını indir</button></span>
     </div>
-    <p class="note">Konuşma, kısa duraklamalarda cümle cümle metne çevrilir; metin birkaç saniye geriden gelir. Her şey bu cihazda işlenir, ses hiçbir yere gönderilmez. İlk kullanımda modeller bir kez indirilir. Hoparlöre yakın durmak doğruluğu çok artırır.</p>
+    <p class="note">NVIDIA motorunda metin konuşurken yazılır; Whisper ve Bulut’ta kısa duraklamalarda cümle cümle gelir. Bulut dışındaki motorlarda ses bu cihazdan çıkmaz. İlk kullanımda modeller bir kez indirilir. Hoparlöre yakın durmak doğruluğu çok artırır.</p>
   </section>
 
   <section class="card" id="paneFile" hidden>
@@ -258,7 +260,7 @@ details.set[open] summary{margin-bottom:12px}
 <script>
 'use strict';
 const $ = (id) => document.getElementById(id);
-const { SR, Segmenter, Resampler, Speakers, recluster, cleanText } = TK;
+const { SR, Segmenter, Vad, Resampler, Speakers, recluster, cleanText } = TK;
 const KEY = 'transkript.v2';
 
 // ---------- Durum ----------
@@ -272,10 +274,13 @@ let state = {
 };
 try { const s = JSON.parse(localStorage.getItem(KEY) || 'null'); if (s) state = { ...state, ...s, set: { ...state.set, ...(s.set || {}) } }; } catch {}
 if (!state.set.chosen) state.set.model = DEFAULT_MODEL;
+// Anlık motor 4 çekirdek ve ~2 GB boş bellek ister: telefonda yok; kullanıcı kendisi motor seçmediyse bilgisayarda varsayılan
+if (isMobile) { document.querySelector('#engine option[value="nemo"]').remove(); if (state.set.engine === 'nemo') state.set.engine = 'local'; }
+else if (!state.set.engineChosen && state.set.engine === 'local' && navigator.hardwareConcurrency >= 4) state.set.engine = 'nemo';
 // Ekran kartı (WebGPU) çok daha hızlı; telefonda yalnızca küçük modellerde, daha önce hata vermediyse
 let gpuOK = false;   // navigator.gpu olsa da bazı telefonlarda ekran kartı bağlantısı alınamıyor
 async function probeGPU() { try { gpuOK = !!(hasGPU && await navigator.gpu.requestAdapter()); } catch { gpuOK = false; } }
-const deviceFor = (m) => gpuOK && !state.set.noGPU && !(isMobile && /small|large/.test(m)) ? 'webgpu' : 'wasm';   // kullanıcı kendisi seçmediyse cihaza uygun olanı kullan
+const deviceFor = (m) => gpuOK && !state.set.gpuBad && !(isMobile && /small|large/.test(m)) ? 'webgpu' : 'wasm';   // kullanıcı kendisi seçmediyse cihaza uygun olanı kullan
 if (isMobile) {
   const big = document.querySelector('#model option[value*="large"]'); if (big) big.remove();
   if (state.set.model.includes('large')) state.set.model = DEFAULT_MODEL;
@@ -286,7 +291,7 @@ let speakers = new Speakers(state.spk || {});
 let saveT;
 function save() {
   clearTimeout(saveT);
-  saveT = setTimeout(() => { state.spk = speakers.toJSON(); try { localStorage.setItem(KEY, JSON.stringify(state)); } catch {} }, 400);
+  saveT = setTimeout(() => { state.spk = speakers.toJSON(); try { localStorage.setItem(KEY, JSON.stringify(state)); } catch { toast('Metin tarayıcıya kaydedilemedi (yer dolu). Sayfayı kapatmadan TXT ya da PDF indirin.', 6000); } }, 400);
 }
 const uid = () => Math.random().toString(36).slice(2, 10);
 function toast(msg, ms = 2800) {
@@ -311,7 +316,7 @@ const recLang = () => (trOn() ? state.set.trMode.split('-')[0] : state.set.lang)
 ['engine', 'lang', 'maxSpk', 'spkSens', 'model'].forEach((k) => {
   $(k).value = state.set[k];
   $(k).addEventListener('change', () => {
-    state.set[k] = $(k).value; if (k === 'model') state.set.chosen = true;
+    state.set[k] = $(k).value; if (k === 'model') state.set.chosen = true; if (k === 'engine') state.set.engineChosen = true;
     applySpkSettings(); save(); checkModels();
     // konuşmacı ayarı değişince mevcut metni de yeni ayara göre düzenle
     if ((k === 'maxSpk' || k === 'spkSens') && !live && !fileJob && !state.manual && diarOn() && regroup()) toast('Konuşmacılar yeni ayara göre düzenlendi.');
@@ -514,24 +519,27 @@ $('regroup').onclick = () => {
 
 // ---------- Model çalışanı ve iş kuyruğu ----------
 let worker = null, ready = null, busy = false, readyKey = '';
-let modelReady = false, loading = false, dl = null, runInfo = null;
+let modelReady = false, loading = false, dl = null, runInfo = null, loadTries = 0;
 const queue = [];
-let jobDone = 0, jobTotal = 0, fileJob = false;
+let jobTotal = 0, fileJob = false;
 
 function setStatus(text, err) {
   const el = fileJob ? $('fStatus') : $('liveStatus');
   el.textContent = text || ''; el.classList.toggle('err', !!err);
 }
 const cloudOn = () => state.set.engine === 'cloud';
+const nemoOn = () => state.set.engine === 'nemo';
+const engineKey = () => (state.set.engine === 'local' ? state.set.model : state.set.engine) + '|' + diarOn();
 function ensureWorker() {
-  const key = (cloudOn() ? 'cloud' : state.set.model) + '|' + diarOn();
+  const key = engineKey();
   if (ready && readyKey === key) return ready;
   if (cloudOn() && !diarOn()) {
     // bulut + konuşmacı ayrımı yok: cihazda hiçbir model gerekmez
     readyKey = key; modelReady = true; loading = false; runInfo = { device: 'cloud' };
     ready = Promise.resolve(); showModel(); return ready;
   }
-  if (!worker) {
+  if (!nemoOn()) nemoStop();   // ~1,5 GB belleği boşuna tutma
+  if (!worker && !(nemoOn() && !diarOn())) {
     worker = new Worker('worker.js', { type: 'module' });
     worker.onmessage = onWorker;
     worker.onerror = (e) => { failLoad('Model çalıştırılamadı: ' + (e.message || 'internet bağlantısını kontrol edin')); };
@@ -539,15 +547,81 @@ function ensureWorker() {
   readyKey = key; modelReady = false; loading = true; dl = null; showModel();
   ready = new Promise((res, rej) => { ensureWorker.res = res; ensureWorker.rej = rej; });
   ready.catch(() => {});
-  worker.postMessage({ type: 'load', model: state.set.model, device: deviceFor(state.set.model), diar: diarOn(), asr: !cloudOn() });
+  if (nemoOn()) nemoLoad(); else loadMain();
   return ready;
+}
+// Whisper ve/veya konuşmacı ses izi modeli (worker.js); bulut ve Nemotron'da yalnızca ikincisi
+const loadMain = () => worker.postMessage({ type: 'load', model: state.set.model, device: deviceFor(state.set.model), diar: diarOn(), asr: state.set.engine === 'local' });
+
+// ---------- Anlık motor: NVIDIA Nemotron (nemo.worker.js) ----------
+let nemo = null, nemoInfo = null, nemoLag = 0, nemoFed = 0;   // nemoFed: süren cümlede verilen örnek
+const nemoWait = new Map();
+function nemoStop() {
+  if (nemo) nemo.terminate();
+  nemo = nemoInfo = null; nemoLag = nemoFed = 0;
+  nemoWait.forEach((w) => w.rej(new Error('Nemotron durdu'))); nemoWait.clear();
+}
+function nemoSpawn() {
+  if (nemo) return;
+  nemo = new Worker('nemo.worker.js');
+  nemo.onerror = (e) => { nemoStop(); failLoad('NVIDIA modeli çalıştırılamadı: ' + (e.message || 'internet bağlantısını kontrol edin')); };
+  nemo.onmessage = ({ data: m }) => {
+    if (m.type === 'ready') { nemoInfo = m; nemoLoaded(); }
+    else if (m.type === 'partial') { if (live) { $('interim').textContent = m.text; $('interim').hidden = !m.text; } }
+    else if (m.type === 'fed') nemoLag -= m.n;
+    else if (m.type === 'final') { const w = nemoWait.get(m.id); nemoWait.delete(m.id); if (w) w.res(m.text); }
+    else if (m.type === 'error') { nemoStop(); failLoad('NVIDIA modeli: ' + m.message + (/memory|alloc/i.test(m.message) ? ' (bellek yetmedi; Whisper ya da Bulut motorunu seçin)' : '')); }
+    else onWorker({ data: m });   // indirme ilerlemesi, durum
+  };
+  nemo.postMessage({ type: 'load' });
+}
+const nemoLoad = () => { nemoSpawn(); if (nemoInfo) nemoLoaded(); };
+function nemoLoaded() { if (diarOn() && worker) loadMain(); else onWorker({ data: nemoInfo }); }
+// çalışan yoksa (yeniden kuruluyor) atla: cümlenin sesi u.audio'da duruyor, sonra baştan verilir
+const nemoFeed = (f) => { if (!nemo) return; nemoLag += f.length; nemoFed += f.length; nemo.postMessage({ type: 'audio', samples: f, lang: recLang() }); };
+function nemoEnd(id) {
+  if (!nemo) return Promise.resolve(null);
+  nemoFed = 0;
+  const p = new Promise((res, rej) => nemoWait.set(id, { res, rej }));
+  p.catch(() => {});
+  nemo.postMessage({ type: 'end', id, lang: recLang() });
+  return p;
+}
+// Canlıda ses zaten akarken verildi (u.stream); dosyada ya da çalışan yeniden kurulduysa parçanın tamamı şimdi verilir
+async function nemoJob(u) {
+  try {
+    const emb = workerEmbed(u);
+    let text = u.stream ? await u.stream.catch(() => null) : null;
+    if (inflight !== u) return;   // çalışan çöktü: failLoad cümleyi kuyruğa geri koydu
+    if (text == null) { nemoFeed(u.audio); text = await nemoEnd(u.id); }
+    const e = await emb;
+    if (inflight === u) onWorker({ data: { type: 'result', id: u.id, text: sentence(text || ''), emb: e } });
+  } catch (e) {
+    if (inflight === u) onWorker({ data: { type: 'error', id: u.id, message: e.message } });
+  }
+}
+/** Akışlı modelin çıktısı: baş harf büyük, sonda noktalama yoksa nokta. */
+function sentence(t) {
+  t = t.trim(); if (!t) return '';
+  t = t[0].toLocaleUpperCase(recLang() === 'en' ? 'en' : 'tr') + t.slice(1);
+  return /[.?!…]$/.test(t) ? t : t + '.';
 }
 function failLoad(msg) {
   modelReady = false; loading = false; showModel(msg);
   setStatus(msg, true);
   if (ensureWorker.rej) ensureWorker.rej(new Error(msg));
   if (worker) worker.terminate();
-  worker = null; ready = null; busy = false; queue.length = 0;
+  const u = inflight;   // işlenmekte olan cümle kaybolmasın
+  if (u && !u.interim && u.audio && (u.tries = (u.tries || 0) + 1) <= 3) queue.unshift(u);
+  worker = null; ready = null; busy = false; inflight = null;
+  embWait.forEach((res) => res(null)); embWait.clear();
+  // internet kopması gibi geçici hatalarda konuşmaları atma: bekle, yeniden dene
+  if ((live || queue.length) && ++loadTries <= 5) {
+    setStatus(msg + ' · yeniden denenecek, konuşmalar bekletiliyor', true);
+    setTimeout(() => ensureWorker().then(pump, () => {}), 4000 * loadTries);
+    return updateWorking();
+  }
+  loadTries = 0; queue.length = 0;
   stopLive(); endFile();
   updateWorking();
 }
@@ -555,7 +629,7 @@ function onWorker({ data: m }) {
   if (m.type === 'gpufail') {
     // ekran kartı hatası: çalışanı kapat, işlemciyle yeniden kur; işlenen parça kaybolmasın
     console.warn('WebGPU:', m.message);
-    state.set.noGPU = true; save();
+    state.set.gpuBad = true; save();
     const u = inflight; inflight = null; busy = false;
     if (u && !u.interim) queue.unshift(u);
     if (ensureWorker.rej) ensureWorker.rej(new Error('gpu'));
@@ -569,8 +643,8 @@ function onWorker({ data: m }) {
     if (m.total) { dl = m; showModel(); }
   } else if (m.type === 'status') { dl = null; showModel(m.text); }
   else if (m.type === 'ready') {
-    modelReady = true; loading = false; dl = null; runInfo = m;
-    if (deviceFor(state.set.model) === 'webgpu' && m.device !== 'webgpu') { state.set.noGPU = true; save(); }
+    modelReady = true; loading = false; dl = null; runInfo = nemoOn() && nemoInfo ? nemoInfo : m; loadTries = 0;
+    if (state.set.engine === 'local' && deviceFor(state.set.model) === 'webgpu' && m.device !== 'webgpu') { state.set.gpuBad = true; save(); }
     showModel();
     if (fileJob) setStatus('Metne çevriliyor…');
     ensureWorker.res && ensureWorker.res();
@@ -598,14 +672,14 @@ function onWorker({ data: m }) {
         if (live && diarOn() && ++sinceRegroup >= 8) { sinceRegroup = 0; liveRegroup(); }
       }
     }
-    if (u && u.file) { jobDone++; fileProgress(); }
+    if (u && u.file) { fileAt = u.end; fileProgress(); }
     pump();
   }
 }
 let inflight = null, lastFinalStart = -1, interimAt = 0;
 // Cihaz boştayken, süren konuşmanın o ana kadarki kısmını çevir (ara metin)
 function maybeInterim() {
-  if (!live || !modelReady || busy || queue.length || !seg || cloudOn()) return;
+  if (!live || !modelReady || busy || queue.length || !seg || state.set.engine !== 'local') return;
   const c = seg.current();
   if (!c || c.audio.length < SR * 1.0 || c.start <= lastFinalStart) return;
   if (performance.now() - interimAt < 700) return;
@@ -627,6 +701,7 @@ async function pump() {
   if (busy || !queue.length) return;
   const u = queue.shift();
   busy = true; inflight = u;
+  if (nemoOn()) { nemoJob(u); updateWorking(); return; }
   if (cloudOn()) { cloudJob(u); updateWorking(); return; }
   worker.postMessage({ type: 'utt', id: u.id, audio: u.audio, lang: recLang(), diar: diarOn() });
   updateWorking();
@@ -685,6 +760,12 @@ async function cloudJob(u) {
     onWorker({ data: { type: 'result', id: u.id, text, emb } });
     if (live) setStatus(`Dinleniyor · son parça: ${dur.toFixed(1)} sn ses → ${took.toFixed(1)} sn`);
   } catch (e) {
+    if (!e.fatal && (u.tries = (u.tries || 0) + 1) <= 20) {
+      // bağlantı kopması: cümle kaybolmasın, bağlantı gelince sırayla gönder
+      setStatus(`Bulut: ${e.message} · ${queue.length + 1} cümle bekliyor, yeniden denenecek`, true);
+      setTimeout(() => { inflight = null; busy = false; if (u.file && !fileJob) return pump(); queue.unshift(u); pump(); }, Math.min(15000, 3000 * u.tries));
+      return;
+    }
     if (e.fatal) { queue.length = 0; stopLive(); endFile('Bulut: ' + e.message); }
     setStatus('Bulut: ' + e.message, true);
     onWorker({ data: { type: 'error', id: u.id, message: e.message } });
@@ -715,6 +796,7 @@ function loadText() {
 function liveText() {
   const n = queue.length + (busy ? 1 : 0);
   if (!modelReady) return `Kayıt sürüyor. ${loadText()}. Metin, modeller hazır olunca gelmeye başlayacak; konuşmalar kaybolmaz.`;
+  if (nemoOn()) return nemoLag > SR * 4 ? 'Dinleniyor… (bu bilgisayar anlık motora yetişemiyor, metin gecikiyor; Whisper ya da Bulut motorunu deneyin)' : 'Dinleniyor · anlık';
   return n > 2 ? `Dinleniyor… (${n} parça sırada; cihaz yetişemiyorsa “Hızlı” ayarını seçin)` : 'Dinleniyor…';
 }
 // Ayarlardaki model satırı + canlı/dosya durum satırı
@@ -737,10 +819,17 @@ function showModel(extra) {
 let cachedState = null;
 async function checkModels() {
   $('cloudBox').hidden = !cloudOn();
-  $('modelBox').hidden = cloudOn();
-  if (modelReady && readyKey === (cloudOn() ? 'cloud' : state.set.model) + '|' + diarOn()) return;
+  $('modelBox').hidden = state.set.engine !== 'local';
+  $('nemoHint').hidden = !nemoOn();
+  if (modelReady && readyKey === engineKey()) return;
   modelReady = false; cachedState = null;
   try {
+    if (nemoOn()) {
+      const n = (await (await caches.open('nemotron-v1')).keys()).length;
+      cachedState = n >= 4;
+      if (cachedState) { loadVad(); ensureWorker().catch(() => {}); }
+      return showModel();
+    }
     const keys = (await (await caches.open('transformers-cache')).keys()).map((r) => r.url);
     const has = (repo, part) => keys.some((u) => u.includes('/' + repo + '/') && u.includes(part));
     const m = state.set.model;
@@ -750,10 +839,23 @@ async function checkModels() {
     const spkOk = !diarOn() || has('Xenova/wavlm-base-plus-sv', '.onnx');
     cachedState = cloudOn() ? spkOk : has(m, enc) && has(m, dec) && spkOk;
   } catch { cachedState = false; }
-  if (cachedState) ensureWorker().catch(() => {});
+  if (cachedState) { loadVad(); ensureWorker().catch(() => {}); }
   showModel();
 }
-$('dlModels').onclick = () => ensureWorker().catch(() => {});
+$('dlModels').onclick = () => { loadVad(); ensureWorker().catch(() => {}); };
+
+// Silero konuşma algılayıcı (sayfada çalışır, 0,6 MB model + onnxruntime). Yüklenemezse enerjiye bakılır.
+const ORT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
+let vadLoad = null;
+function loadVad() {
+  return (vadLoad ||= (async () => {
+    await loadScript(ORT + 'ort.wasm.min.js');
+    ort.env.wasm.wasmPaths = ORT; ort.env.wasm.numThreads = 1;
+    return { ort, session: await ort.InferenceSession.create('silero_vad.onnx', { executionProviders: ['wasm'] }) };
+  })().catch((e) => { console.warn('Silero:', e); vadLoad = null; return null; }));
+}
+// Akışlı motorda uzun cümleyi zorla bölme (sözcük kaybettiriyor): 12 sn'den sonra ilk kısa duraklamayı bekle
+const newSegmenter = (onUtt, opts) => new Vad(loadVad(), new Segmenter(onUtt, { frame: Vad.FRAME, ...(nemoOn() && { maxLen: 30, softLen: 12 }), ...opts }));
 function enqueue(u, extra) {
   queue.push(Object.assign({ id: uid() }, u, extra));
   pump();
@@ -864,6 +966,8 @@ async function startLive() {
     return;
   }
   stream = streams[0];
+  // mikrofon çıkarılırsa kaydı düzgünce bitir (paylaşım kendi uyarısını veriyor)
+  streams.forEach((x) => x.getAudioTracks().forEach((t) => t.addEventListener('ended', () => { if (live && streams.includes(x)) { stopLive(); toast('Mikrofon bağlantısı kesildi; kayıt durduruldu.', 5000); } })));
   live = true; session++; t0 = performance.now();
   const sess = session;
   // Mümkünse tarayıcının kendi (yüksek kaliteli) dönüştürücüsüyle doğrudan 16 kHz al
@@ -873,7 +977,14 @@ async function startLive() {
   try { actx = new AC({ sampleRate: SR }); srcs = streams.map((x) => actx.createMediaStreamSource(x)); }
   catch { if (actx) actx.close(); actx = new AC(); srcs = streams.map((x) => actx.createMediaStreamSource(x)); }
   const rs = new Resampler(actx.sampleRate);
-  seg = new Segmenter((u) => { lastPiece = u.audio.slice(); $('playLast').hidden = false; enqueue(u, { session: sess }); }, { endSilence: 0.6, maxLen: 14 });
+  if (actx.state === 'suspended') actx.resume();
+  const onUtt = (u) => {
+    lastPiece = u.audio.slice(); $('playLast').hidden = false;
+    u.id = uid();
+    if (nemoOn()) { const whole = nemoFed >= u.audio.length - SR * 0.2; const p = nemoEnd(u.id); if (whole) u.stream = p; }
+    enqueue(u, { session: sess });
+  };
+  seg = newSegmenter(onUtt, { endSilence: 0.6, ...(nemoOn() && { onFrame: nemoFeed, onDrop: () => nemoEnd('') }) });
   lastFinalStart = -1;
   const onSamples = (x) => {
     const y = rs.push(x); seg.push(y);
@@ -900,28 +1011,40 @@ async function startLive() {
     mediaRec.onstop = () => { audioBlob = new Blob(audioChunks, { type: mediaRec.mimeType || 'audio/webm' }); $('recActions').hidden = false; };
     mediaRec.start(1000);
   }
-  tick = setInterval(() => { $('timer').textContent = mmss((performance.now() - t0) / 1000); maybeInterim(); }, 300);
+  tick = setInterval(() => { if (nemoOn() && modelReady) setStatus(liveText()); $('timer').textContent = mmss((performance.now() - t0) / 1000); maybeInterim(); }, 300);
   setLiveUI();
+  keepAwake();
   ensureWorker().catch(() => {});
   setStatus(liveText());
 }
+// Kayıtta ekran kapanıp mikrofonu durdurmasın (sekmeye dönünce yeniden istenmesi gerekir)
+let wake = null;
+async function keepAwake() {
+  try {
+    const w = await navigator.wakeLock.request('screen');
+    if (live) wake = w; else w.release();
+  } catch {}
+}
+document.addEventListener('visibilitychange', () => { if (live && document.visibilityState === 'visible') keepAwake(); });
 function stopLive() {
   if (!live) return;
   live = false;
   clearInterval(tick);
   $('interim').hidden = true;
-  if (seg) seg.flush();
+  const s0 = seg;
   try { node && node.disconnect(); } catch {}
   if (mediaRec && mediaRec.state !== 'inactive') mediaRec.stop();
   streams.forEach((x) => x.getTracks().forEach((t) => t.stop())); streams = [];
   if (actx) actx.close();
   stream = actx = node = seg = mediaRec = null;
   $('meter').style.width = '0';
+  if (wake) { wake.release().catch(() => {}); wake = null; }
   setLiveUI();
-  const n = queue.length + (busy ? 1 : 0);
-  setStatus(n ? 'Kalan konuşmalar metne çevriliyor…' : '');
-  needRegroup = true;
-  pump();
+  (s0 ? s0.flush() : Promise.resolve()).then(() => {   // sıradaki son sesler de işlensin
+    if (!live && !$('liveStatus').classList.contains('err')) setStatus(queue.length || busy ? 'Kalan konuşmalar metne çevriliyor…' : '');
+    needRegroup = true;
+    pump();
+  });
 }
 $('liveBtn').onclick = () => (live ? stopLive() : startLive());
 let lastPiece = null;
@@ -934,7 +1057,7 @@ $('playLast').onclick = () => {
 $('dlAudio').onclick = () => audioBlob && download(audioBlob, fileBase() + (audioBlob.type.includes('mp4') ? '.m4a' : audioBlob.type.includes('ogg') ? '.ogg' : '.webm'));
 
 // ---------- Dosya ----------
-let chosen = null, segDone = false;
+let chosen = null, segDone = false, fileDur = 0, fileAt = 0;
 function tab(which) {
   $('tabLive').setAttribute('aria-selected', which === 'live');
   $('tabFile').setAttribute('aria-selected', which === 'file');
@@ -957,7 +1080,9 @@ $('drop').addEventListener('drop', (e) => e.dataTransfer.files[0] && pickFile(e.
 
 async function decode(file) {
   const buf = await file.arrayBuffer();
-  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const AC = window.AudioContext || window.webkitAudioContext;
+  let ctx;   // tarayıcının kendi dönüştürücüsüyle doğrudan 16 kHz (daha temiz)
+  try { ctx = new AC({ sampleRate: SR }); } catch { ctx = new AC(); }
   try {
     const ab = await ctx.decodeAudioData(buf);
     const mono = new Float32Array(ab.length);
@@ -968,8 +1093,9 @@ async function decode(file) {
 function fileProgress() {
   const p = $('fProg');
   p.classList.add('on');
-  p.firstElementChild.style.width = (jobTotal ? Math.round((jobDone / jobTotal) * 100) : 0) + '%';
-  if (ready && fileJob) setStatus(`Metne çevriliyor… %${jobTotal ? Math.round((jobDone / jobTotal) * 100) : 0}`);
+  const pct = fileDur ? Math.min(100, Math.round((fileAt / fileDur) * 100)) : 0;
+  p.firstElementChild.style.width = pct + '%';
+  if (ready && fileJob) setStatus(`Metne çevriliyor… %${pct}`);
 }
 function endFile(msg) {
   if (!fileJob) return;
@@ -985,7 +1111,7 @@ $('fStop').onclick = () => {
 };
 $('fRun').onclick = async () => {
   if (!chosen || fileJob || cloudMissing()) return;
-  fileJob = true; segDone = false; jobDone = 0; jobTotal = 0;
+  fileJob = true; segDone = false; jobTotal = 0;
   $('fRun').disabled = true; $('fStop').hidden = false; setLiveUI();
   setStatus('Ses dosyası okunuyor…');
   ensureWorker().catch(() => {});
@@ -996,9 +1122,11 @@ $('fRun').onclick = async () => {
   if (!state.title) { state.title = chosen.name.replace(/\.[^.]+$/, ''); $('title').value = state.title; save(); }
   session++;
   const sess = session;
-  const s = new Segmenter((u) => { jobTotal++; enqueue(u, { session: sess, file: true }); });
-  for (let i = 0; i < audio.length && fileJob; i += SR) s.push(audio.subarray(i, i + SR));
-  if (fileJob) { s.flush(); segDone = true; fileProgress(); pump(); }
+  fileDur = audio.length / SR; fileAt = 0;
+  const s = newSegmenter((u) => { if (!fileJob || sess !== session) return; jobTotal++; enqueue(u, { session: sess, file: true }); });
+  for (let i = 0; i < audio.length && fileJob && sess === session; i += SR) await s.push(audio.subarray(i, i + SR));
+  if (sess !== session) return;
+  if (fileJob) { await s.flush(); segDone = true; fileProgress(); pump(); }
   if (fileJob && !jobTotal) endFile('Dosyada konuşma bulunamadı.');
 };
 

@@ -4,18 +4,22 @@
   'use strict';
   const SR = 16000;
 
-  // Basit enerji tabanlı konuşma algılayıcı. 16 kHz mono örnekleri parça parça alır,
-  // sessizlikle biten konuşma bölümlerini (utterance) onUtt ile verir.
+  // Konuşma bölütleyici. 16 kHz mono örnekleri parça parça alır, sessizlikle biten konuşma
+  // bölümlerini (utterance) onUtt ile verir. "Konuşma mı?" kararı Silero'dan (Vad) gelir;
+  // Silero yüklenemezse ses enerjisine bakılır (kısık ve gürültülü ortamda çok şey kaçırır).
   class Segmenter {
     constructor(onUtt, opts = {}) {
       this.onUtt = onUtt;
+      this.onFrame = opts.onFrame;                          // süren bölüme eklenen her çerçeve (akışlı motor için)
+      this.onDrop = opts.onDrop;                            // bölüm çok kısaydı, onUtt gelmeyecek
       this.frame = opts.frame || 480;                       // 30 ms
       this.endSilence = opts.endSilence ?? 0.7;             // bu kadar sessizlik bölümü bitirir (sn)
       this.maxLen = opts.maxLen ?? 14;                      // daha uzun bölüm en sessiz yerden kesilir (sn)
       this.minSpeech = opts.minSpeech ?? 0.35;              // daha kısa sesler gürültü sayılır (sn)
-      this.preRoll = opts.preRoll ?? 0.3;
+      this.preRoll = opts.preRoll ?? 0.5;                   // konuşma başından önce tutulan ses (sn)
       this.shortLen = opts.shortLen ?? 2;                   // bundan kısa bölüm hemen kesilmesin:
-      this.shortSilence = opts.shortSilence ?? 1.0;         // kısa bölümde bu kadar sessizlik bekle (bağlam için)                  // konuşma başından önce tutulan ses (sn)
+      this.shortSilence = opts.shortSilence ?? 1.0;         // kısa bölümde bu kadar sessizlik bekle (bağlam için)
+      this.softLen = opts.softLen ?? Infinity;              // bundan uzun bölüm ilk kısa duraklamada (0,25 sn) biter
       this.absMin = opts.absMin ?? 0.004;                   // mutlak eşik (RMS)
       this.ratio = opts.ratio ?? 3;                         // gürültü tabanının kaç katı konuşma sayılır
       this.noise = opts.noise ?? 0.004;
@@ -33,13 +37,16 @@
       for (; i + F <= buf.length; i += F) this._frame(buf.slice(i, i + F));
       this.pending = buf.slice(i);
     }
-    _frame(f) {
+    // Tek çerçeve (this.frame uzunluğunda) ve Silero'nun konuşma olasılığı
+    pushProb(f, prob) { this._frame(f, prob); }
+    _frame(f, prob) {
       let e = 0;
       for (let k = 0; k < f.length; k++) e += f[k] * f[k];
       const rms = Math.sqrt(e / f.length);
       this.level = rms;
       const thr = Math.max(this.absMin, this.noise * this.ratio);
-      const speech = rms > thr;
+      // Silero: 0,5'te başlar, 0,35'in altına inince biter (kelime sonları kesilmesin)
+      const speech = prob == null ? rms > thr : prob > (this.cur ? 0.35 : 0.5);
       // gürültü tabanı: sessizken hızlı, konuşurken çok yavaş uyum
       if (!speech) this.noise = this.noise * 0.95 + rms * 0.05;
       else this.noise = Math.min(this.noise * 1.002, rms);
@@ -54,20 +61,23 @@
           const pre = this.history.slice(0, -1);
           this.cur = { start: start - pre.length * this.frame, frames: [...pre, f], energies: [...pre.map(() => 0), rms], speech: fs, silence: 0 };
           this.history = [];
+          if (this.onFrame) this.cur.frames.forEach(this.onFrame);
         }
         return;
       }
       const c = this.cur;
       c.frames.push(f); c.energies.push(rms);
+      if (this.onFrame) this.onFrame(f);
       if (speech) { c.speech += fs; c.silence = 0; } else c.silence += fs;
       const len = c.frames.length * fs;
-      const need = (c.frames.length * fs - c.silence) < this.shortLen ? Math.max(this.endSilence, this.shortSilence) : this.endSilence;
+      const need = len > this.softLen ? 0.25 : (c.frames.length * fs - c.silence) < this.shortLen ? Math.max(this.endSilence, this.shortSilence) : this.endSilence;
       if (c.silence >= need) this._emit(c.frames.length - Math.floor(c.silence / fs) + 2);
       else if (len >= this.maxLen) this._cutLongest();
     }
     _cutLongest() {
       // son 4 saniyedeki en sessiz çerçeveden kes, kalan konuşma yeni bölüm olarak devam etsin
       const c = this.cur, fs = this.frame / SR;
+      if (this.onFrame) return this._emit(c.frames.length, true);   // akışlı motor buraya kadarını zaten çözdü
       const from = Math.max(1, c.frames.length - Math.round(4 / fs));
       let best = c.frames.length - 1, bestE = Infinity;
       for (let k = from; k < c.frames.length; k++) if (c.energies[k] < bestE) { bestE = c.energies[k]; best = k; }
@@ -79,7 +89,8 @@
     _emit(nFrames, forced) {
       const c = this.cur; this.cur = null;
       nFrames = Math.min(Math.max(nFrames, 1), c.frames.length);
-      if (c.speech < this.minSpeech && !forced) return;
+      if (!forced) this.history = c.frames.slice(nFrames);   // hemen başlayan sonraki cümlenin ön sesi olsun
+      if (c.speech < this.minSpeech && !forced) { if (this.onDrop) this.onDrop(); return; }
       const audio = new Float32Array(nFrames * this.frame);
       for (let k = 0; k < nFrames; k++) audio.set(c.frames[k], k * this.frame);
       this.onUtt({ start: c.start / SR, end: (c.start + audio.length) / SR, audio });
@@ -96,6 +107,47 @@
       if (this.pending.length) { const p = new Float32Array(this.frame); p.set(this.pending); this.pending = new Float32Array(0); this._frame(p); }
       if (this.cur) this._emit(this.cur.frames.length - Math.floor(this.cur.silence / (this.frame / SR)));
     }
+  }
+
+  // Silero VAD (silero_vad.onnx, MIT) + Segmenter. Sesler sırayla işlenir; push hemen döner.
+  class Vad {
+    static FRAME = 512;                                     // Silero 16 kHz'de 32 ms'lik pencere ister
+    // load: { ort, session } veren söz; model yüklenirken gelen ses sırada bekler, null dönerse enerjiye bakılır
+    constructor(load, seg) {
+      this.load = load; this.seg = seg;
+      this.h = new Float32Array(128); this.c = new Float32Array(128);
+      this.rest = new Float32Array(0); this.chain = Promise.resolve();
+    }
+    async prob(f) {
+      const m = await this.load;
+      if (!m) return null;
+      const T = m.ort.Tensor, S = [2, 1, 64];
+      const o = await m.session.run({ x: new T('float32', f, [1, f.length]), h: new T('float32', this.h, S), c: new T('float32', this.c, S) });
+      this.h = o.new_h.data; this.c = o.new_c.data;
+      return o.prob.data[0];
+    }
+    push(samples) {
+      const x = samples.slice();
+      return (this.chain = this.chain.then(async () => {
+        const F = Vad.FRAME, buf = new Float32Array(this.rest.length + x.length);
+        buf.set(this.rest); buf.set(x, this.rest.length);
+        let i = 0;
+        for (; i + F <= buf.length; i += F) {
+          const f = buf.slice(i, i + F);
+          let p = null;
+          try { p = await this.prob(f); } catch { /* bu pencerede enerjiye bak */ }
+          this.seg.pushProb(f, p);
+        }
+        this.rest = buf.slice(i);
+      }));
+    }
+    // Sıradaki tüm ses işlendikten sonra son bölümü kapat
+    async flush() {
+      if (this.rest.length) await this.push(new Float32Array(Vad.FRAME - this.rest.length));
+      await this.chain; this.seg.flush();
+    }
+    get level() { return this.seg.level; }
+    current() { return this.seg.current(); }
   }
 
   // Herhangi bir örnekleme hızından 16 kHz'e (ortalama alarak) indirger; parça parça çağrılabilir.
@@ -254,7 +306,7 @@
     return t;
   }
 
-  const api = { SR, Segmenter, Resampler, Speakers, recluster, cleanText };
+  const api = { SR, Segmenter, Vad, Resampler, Speakers, recluster, cleanText };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.TK = api;
 })(typeof self !== 'undefined' ? self : this);

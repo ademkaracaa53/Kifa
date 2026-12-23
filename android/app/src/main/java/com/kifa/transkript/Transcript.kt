@@ -17,6 +17,8 @@ class Para(var spk: Int, var text: String, val pieces: MutableList<Piece> = muta
     fun translation(): String = trFull ?: pieces.mapNotNull { it.tr }.joinToString(" ").trim()
 }
 
+private const val SPK_V = 2   // ses izi modeli sürümü: eski modelin izleri yenileriyle karşılaştırılamaz
+
 /** Uygulamanın tüm metin durumu. Yalnızca ana iş parçacığında değiştirilir. */
 object Transcript {
     var title = ""
@@ -66,7 +68,7 @@ object Transcript {
 
     fun save(ctx: Context) {
         val o = JSONObject()
-        o.put("title", title); o.put("manual", manual)
+        o.put("title", title); o.put("manual", manual); o.put("spkV", SPK_V)
         val n = JSONObject(); names.forEach { (k, v) -> n.put(k.toString(), v) }; o.put("names", n)
         val a = JSONArray()
         for (p in paras) {
@@ -88,6 +90,7 @@ object Transcript {
             clear()
             title = o.optString("title"); manual = o.optBoolean("manual")
             o.optJSONObject("names")?.let { n -> n.keys().forEach { k -> names[k.toInt()] = n.getString(k) } }
+            val oldSpk = o.optInt("spkV") != SPK_V
             val a = o.optJSONArray("paras") ?: JSONArray()
             for (i in 0 until a.length()) {
                 val po = a.getJSONObject(i)
@@ -96,7 +99,7 @@ object Transcript {
                 val pa = po.optJSONArray("pieces") ?: JSONArray()
                 for (j in 0 until pa.length()) {
                     val x = pa.getJSONObject(j)
-                    p.pieces.add(Piece(x.optString("t"), x.optDouble("d", 1.0).toFloat(), if (x.isNull("e")) null else x.optString("e"),
+                    p.pieces.add(Piece(x.optString("t"), x.optDouble("d", 1.0).toFloat(), if (oldSpk || x.isNull("e")) null else x.optString("e"),
                         if (x.isNull("tr")) null else x.optString("tr")))
                 }
                 paras.add(p)

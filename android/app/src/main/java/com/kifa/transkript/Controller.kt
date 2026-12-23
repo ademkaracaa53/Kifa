@@ -55,7 +55,7 @@ object Controller : Engine.Listener {
     val cloudCode get() = prefs.getString("cloudCode", "")!!
     val sens get() = prefs.getString("sens", "norm")!!
     val diarOn get() = maxSpk != 1
-    fun spkThr() = when (sens) { "tol" -> 0.6f; "sens" -> 0.76f; else -> 0.68f }
+    fun spkThr() = when (sens) { "tol" -> 0.32f; "sens" -> 0.48f; else -> 0.4f }
 
     fun init(ctx: Context) {
         if (::app.isInitialized) return
@@ -68,7 +68,7 @@ object Controller : Engine.Listener {
     }
 
     fun applySpk() {
-        speakers.threshold = spkThr()
+        speakers.threshold = spkThr() + 0.1f   // canlı karar daha temkinli; toplu düzenleme sonra düzeltir
         speakers.max = if (maxSpk > 1) maxSpk else 8
     }
 
@@ -169,7 +169,7 @@ object Controller : Engine.Listener {
             }
         }
         val withV = parts.filter { it.v != null }
-        if (withV.size < 3 || withV.size > 600) return false
+        if (withV.size < 3 || withV.size > 2000) return false
         val r = recluster(withV.map { Item(it.v!!, it.w) }, spkThr(), if (maxSpk > 1) maxSpk else 0)
         withV.forEachIndexed { i, u -> u.spk = r.labels[i] }
         var prev = 0

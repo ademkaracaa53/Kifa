@@ -260,7 +260,7 @@ details.set[open] summary{margin-bottom:12px}
 <script>
 'use strict';
 const $ = (id) => document.getElementById(id);
-const { SR, Segmenter, Vad, Resampler, Speakers, recluster, cleanText } = TK;
+const { SR, Segmenter, Vad, Resampler, Speakers, recluster, splitWords, cleanText } = TK;
 const KEY = 'transkript.v2';
 
 // ---------- Durum ----------
@@ -273,6 +273,9 @@ let state = {
   set: { engine: 'local', lang: 'tr', maxSpk: '0', spkSens: 'norm', model: DEFAULT_MODEL, source: 'mic', trMode: 'off' },
 };
 try { const s = JSON.parse(localStorage.getItem(KEY) || 'null'); if (s) state = { ...state, ...s, set: { ...state.set, ...(s.set || {}) } }; } catch {}
+// Ses izi modeli değişti: eski modelin izleri yenileriyle karşılaştırılamaz
+const SPK_V = 2;
+if (state.spkV !== SPK_V) { state.spk = null; state.paras.forEach((p) => (p.pieces || []).forEach((x) => { x.e = null; })); }
 if (!state.set.chosen) state.set.model = DEFAULT_MODEL;
 // Anlık motor 4 çekirdek ve ~2 GB boş bellek ister: telefonda yok; kullanıcı kendisi motor seçmediyse bilgisayarda varsayılan
 if (isMobile) { document.querySelector('#engine option[value="nemo"]').remove(); if (state.set.engine === 'nemo') state.set.engine = 'local'; }
@@ -291,7 +294,7 @@ let speakers = new Speakers(state.spk || {});
 let saveT;
 function save() {
   clearTimeout(saveT);
-  saveT = setTimeout(() => { state.spk = speakers.toJSON(); try { localStorage.setItem(KEY, JSON.stringify(state)); } catch { toast('Metin tarayıcıya kaydedilemedi (yer dolu). Sayfayı kapatmadan TXT ya da PDF indirin.', 6000); } }, 400);
+  saveT = setTimeout(() => { state.spk = speakers.toJSON(); state.spkV = SPK_V; try { localStorage.setItem(KEY, JSON.stringify(state)); } catch { toast('Metin tarayıcıya kaydedilemedi (yer dolu). Sayfayı kapatmadan TXT ya da PDF indirin.', 6000); } }, 400);
 }
 const uid = () => Math.random().toString(36).slice(2, 10);
 function toast(msg, ms = 2800) {
@@ -322,12 +325,12 @@ const recLang = () => (trOn() ? state.set.trMode.split('-')[0] : state.set.lang)
     if ((k === 'maxSpk' || k === 'spkSens') && !live && !fileJob && !state.manual && diarOn() && regroup()) toast('Konuşmacılar yeni ayara göre düzenlendi.');
   });
 });
-const spkThr = () => ({ tol: 0.6, norm: 0.68, sens: 0.76 }[state.set.spkSens] || 0.68);
+const spkThr = () => ({ tol: 0.32, norm: 0.4, sens: 0.48 }[state.set.spkSens] || 0.4);
 const diarOn = () => state.set.maxSpk !== '1';
 function applySpkSettings() {
   const n = +state.set.maxSpk;
   speakers.max = n > 1 ? n : 8;
-  speakers.threshold = spkThr();
+  speakers.threshold = spkThr() + 0.1;   // canlı karar daha temkinli; toplu düzenleme sonra düzeltir
   $('paras').classList.toggle('no-diar', !diarOn());
   $('langHint').hidden = state.set.lang !== 'auto';
   if (typeof parasEl !== 'undefined') updateMeta();
@@ -533,13 +536,14 @@ const engineKey = () => (state.set.engine === 'local' ? state.set.model : state.
 function ensureWorker() {
   const key = engineKey();
   if (ready && readyKey === key) return ready;
-  if (cloudOn() && !diarOn()) {
-    // bulut + konuşmacı ayrımı yok: cihazda hiçbir model gerekmez
+  if (diarOn()) spkSpawn();
+  if (cloudOn()) {   // cihazda konuşma tanıma modeli gerekmez
+    nemoStop();
     readyKey = key; modelReady = true; loading = false; runInfo = { device: 'cloud' };
     ready = Promise.resolve(); showModel(); return ready;
   }
   if (!nemoOn()) nemoStop();   // ~1,5 GB belleği boşuna tutma
-  if (!worker && !(nemoOn() && !diarOn())) {
+  if (!worker && !nemoOn()) {
     worker = new Worker('worker.js', { type: 'module' });
     worker.onmessage = onWorker;
     worker.onerror = (e) => { failLoad('Model çalıştırılamadı: ' + (e.message || 'internet bağlantısını kontrol edin')); };
@@ -550,8 +554,32 @@ function ensureWorker() {
   if (nemoOn()) nemoLoad(); else loadMain();
   return ready;
 }
-// Whisper ve/veya konuşmacı ses izi modeli (worker.js); bulut ve Nemotron'da yalnızca ikincisi
-const loadMain = () => worker.postMessage({ type: 'load', model: state.set.model, device: deviceFor(state.set.model), diar: diarOn(), asr: state.set.engine === 'local' });
+const loadMain = () => worker.postMessage({ type: 'load', model: state.set.model, device: deviceFor(state.set.model) });
+
+// ---------- Konuşmacı ses izi (speaker.worker.js) ----------
+// Çalışmazsa metin yine yazılır, yalnızca konuşmacı ayrımı yapılamaz.
+let spkW = null;
+const spkWait = new Map();
+function spkSpawn() {
+  if (spkW) return;
+  spkW = new Worker('speaker.worker.js');
+  const fail = (msg) => { console.warn('Konuşmacı modeli:', msg); spkW.terminate(); spkW = null; spkWait.forEach((res) => res(null)); spkWait.clear(); };
+  spkW.onerror = (e) => fail(e.message);
+  spkW.onmessage = ({ data: m }) => {
+    if (m.type === 'error' && !m.id) return fail(m.message);
+    if (m.type === 'error') console.warn('Konuşmacı modeli:', m.message);
+    const res = spkWait.get(m.id); spkWait.delete(m.id);
+    if (res) res(m.turns || null);
+  };
+  spkW.postMessage({ type: 'load' });
+}
+/** Parçayı kişi değişimlerinden böl: [{ from, to, emb }] */
+async function spkTurns(u) {
+  const whole = [{ from: 0, to: u.audio.length / SR, emb: null }];
+  if (!diarOn()) return whole;
+  spkSpawn();
+  return (await new Promise((res) => { spkWait.set(u.id, res); spkW.postMessage({ type: 'split', id: u.id, audio: u.audio }); })) || whole;
+}
 
 // ---------- Anlık motor: NVIDIA Nemotron (nemo.worker.js) ----------
 let nemo = null, nemoInfo = null, nemoLag = 0, nemoFed = 0;   // nemoFed: süren cümlede verilen örnek
@@ -569,14 +597,14 @@ function nemoSpawn() {
     if (m.type === 'ready') { nemoInfo = m; nemoLoaded(); }
     else if (m.type === 'partial') { if (live) { $('interim').textContent = m.text; $('interim').hidden = !m.text; } }
     else if (m.type === 'fed') nemoLag -= m.n;
-    else if (m.type === 'final') { const w = nemoWait.get(m.id); nemoWait.delete(m.id); if (w) w.res(m.text); }
+    else if (m.type === 'final') { const w = nemoWait.get(m.id); nemoWait.delete(m.id); if (w) w.res(m); }
     else if (m.type === 'error') { nemoStop(); failLoad('NVIDIA modeli: ' + m.message + (/memory|alloc/i.test(m.message) ? ' (bellek yetmedi; Whisper ya da Bulut motorunu seçin)' : '')); }
     else onWorker({ data: m });   // indirme ilerlemesi, durum
   };
   nemo.postMessage({ type: 'load' });
 }
 const nemoLoad = () => { nemoSpawn(); if (nemoInfo) nemoLoaded(); };
-function nemoLoaded() { if (diarOn() && worker) loadMain(); else onWorker({ data: nemoInfo }); }
+const nemoLoaded = () => onWorker({ data: nemoInfo });
 // çalışan yoksa (yeniden kuruluyor) atla: cümlenin sesi u.audio'da duruyor, sonra baştan verilir
 const nemoFeed = (f) => { if (!nemo) return; nemoLag += f.length; nemoFed += f.length; nemo.postMessage({ type: 'audio', samples: f, lang: recLang() }); };
 function nemoEnd(id) {
@@ -590,12 +618,12 @@ function nemoEnd(id) {
 // Canlıda ses zaten akarken verildi (u.stream); dosyada ya da çalışan yeniden kurulduysa parçanın tamamı şimdi verilir
 async function nemoJob(u) {
   try {
-    const emb = workerEmbed(u);
-    let text = u.stream ? await u.stream.catch(() => null) : null;
+    let r = u.stream ? await u.stream.catch(() => null) : null;
     if (inflight !== u) return;   // çalışan çöktü: failLoad cümleyi kuyruğa geri koydu
-    if (text == null) { nemoFeed(u.audio); text = await nemoEnd(u.id); }
-    const e = await emb;
-    if (inflight === u) onWorker({ data: { type: 'result', id: u.id, text: sentence(text || ''), emb: e } });
+    if (r == null) { nemoFeed(u.audio); r = await nemoEnd(u.id); }
+    if (inflight !== u) return;
+    const texts = u.turns.length > 1 ? splitWords(r.words, u.turns) : [r.text];
+    onWorker({ data: { type: 'result', id: u.id, parts: u.turns.map((t, i) => ({ ...t, text: sentence(texts[i]) })) } });
   } catch (e) {
     if (inflight === u) onWorker({ data: { type: 'error', id: u.id, message: e.message } });
   }
@@ -614,7 +642,6 @@ function failLoad(msg) {
   const u = inflight;   // işlenmekte olan cümle kaybolmasın
   if (u && !u.interim && u.audio && (u.tries = (u.tries || 0) + 1) <= 3) queue.unshift(u);
   worker = null; ready = null; busy = false; inflight = null;
-  embWait.forEach((res) => res(null)); embWait.clear();
   // internet kopması gibi geçici hatalarda konuşmaları atma: bekle, yeniden dene
   if ((live || queue.length) && ++loadTries <= 5) {
     setStatus(msg + ' · yeniden denenecek, konuşmalar bekletiliyor', true);
@@ -638,7 +665,6 @@ function onWorker({ data: m }) {
     ensureWorker().catch(() => {}); pump();
     return;
   }
-  if (m.type === 'emb') { const r = embWait.get(m.id); embWait.delete(m.id); if (r) r(m.emb); return; }
   if (m.type === 'download') {
     if (m.total) { dl = m; showModel(); }
   } else if (m.type === 'status') { dl = null; showModel(m.text); }
@@ -665,10 +691,12 @@ function onWorker({ data: m }) {
       if (!u) return failLoad('Hata: ' + m.message);
       console.warn(m.message);
     } else if (u) {
-      const text = cleanText(m.text);
-      if (text) {
-        const spk = diarOn() ? speakers.assign(m.emb, u.end - u.start) : 0;
-        addText(text, spk, u, m.emb);
+      // Nemotron'da bir cümle birden çok kişiye bölünebilir (parts); diğer motorlarda ses önceden bölündü
+      for (const x of m.parts || [{ ...u.turns[0], text: m.text }]) {
+        const text = cleanText(x.text), dur = x.to - x.from;
+        if (!text) continue;
+        const spk = diarOn() ? speakers.assign(x.emb, dur) : 0;
+        addText(text, spk, { start: u.start + x.from, end: u.start + x.to, session: u.session }, x.emb);
         if (live && diarOn() && ++sinceRegroup >= 8) { sinceRegroup = 0; liveRegroup(); }
       }
     }
@@ -685,7 +713,7 @@ function maybeInterim() {
   if (performance.now() - interimAt < 700) return;
   interimAt = performance.now();
   busy = true; inflight = { interim: true, start: c.start, session };
-  worker.postMessage({ type: 'utt', id: 'interim', audio: c.audio, lang: recLang(), diar: false, interim: true }, [c.audio.buffer]);
+  worker.postMessage({ type: 'utt', id: 'interim', audio: c.audio, lang: recLang(), interim: true }, [c.audio.buffer]);
 }
 async function pump() {
   updateWorking();
@@ -699,20 +727,24 @@ async function pump() {
   }
   try { await ensureWorker(); } catch { return; }
   if (busy || !queue.length) return;
-  const u = queue.shift();
+  let u = queue.shift();
   busy = true; inflight = u;
+  if (!u.turns) {
+    const t = await spkTurns(u);
+    if (inflight !== u) return;   // bu arada çalışan çöktü, cümle kuyrukta
+    u.turns = t;
+    if (t.length > 1 && !nemoOn()) {   // her kişinin sesini ayrı çevir
+      queue.unshift(...t.map((x) => ({ ...u, id: uid(), start: u.start + x.from, end: u.start + x.to, audio: u.audio.slice(Math.round(x.from * SR), Math.round(x.to * SR)), turns: [{ from: 0, to: x.to - x.from, emb: x.emb }] })));
+      u = queue.shift(); inflight = u;
+    }
+  }
   if (nemoOn()) { nemoJob(u); updateWorking(); return; }
   if (cloudOn()) { cloudJob(u); updateWorking(); return; }
-  worker.postMessage({ type: 'utt', id: u.id, audio: u.audio, lang: recLang(), diar: diarOn() });
+  worker.postMessage({ type: 'utt', id: u.id, audio: u.audio, lang: recLang() });
   updateWorking();
 }
 
 // ---------- Bulut motoru (kullanıcının Cloudflare Worker'ı: cloudflare/worker.js) ----------
-const embWait = new Map();
-function workerEmbed(u) {
-  if (!diarOn() || !worker) return Promise.resolve(null);
-  return new Promise((res) => { embWait.set(u.id, res); worker.postMessage({ type: 'embed', id: u.id, audio: u.audio }); });
-}
 function wavBytes(f32) {
   const b = new ArrayBuffer(44 + f32.length * 2), v = new DataView(b);
   const w = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
@@ -755,9 +787,9 @@ async function cloudTranscribe(audio) {
 async function cloudJob(u) {
   try {
     const t0 = performance.now();
-    const [text, emb] = await Promise.all([cloudTranscribe(u.audio), workerEmbed(u)]);
+    const text = await cloudTranscribe(u.audio);
     const took = (performance.now() - t0) / 1000, dur = u.end - u.start;
-    onWorker({ data: { type: 'result', id: u.id, text, emb } });
+    onWorker({ data: { type: 'result', id: u.id, text } });
     if (live) setStatus(`Dinleniyor · son parça: ${dur.toFixed(1)} sn ses → ${took.toFixed(1)} sn`);
   } catch (e) {
     if (!e.fatal && (u.tries = (u.tries || 0) + 1) <= 20) {
@@ -803,7 +835,7 @@ function liveText() {
 function showModel(extra) {
   const info = $('modelInfo'), bar = $('mProg');
   info.classList.toggle('ok', modelReady);
-  if (modelReady && cloudOn()) info.textContent = diarOn() ? '✓ Konuşmacı modeli hazır · metin Cloudflare sunucunuzda çevrilir' : '✓ Metin Cloudflare sunucunuzda çevrilir';
+  if (modelReady && cloudOn()) info.textContent = '✓ Metin Cloudflare sunucunuzda çevrilir';
   else if (modelReady) info.textContent = '✓ Modeller hazır · ' + (runInfo && runInfo.device === 'webgpu' ? 'ekran kartı hızlandırması' : `işlemci, ${runInfo && runInfo.threads > 1 ? runInfo.threads + ' çekirdek' : 'tek çekirdek'}`);
   else if (loading) info.textContent = extra || loadText();
   else info.textContent = extra || (cachedState === false ? 'Modeller henüz indirilmedi. Toplantıdan önce Wi-Fi’da indirmeniz önerilir.' : '');
@@ -836,8 +868,7 @@ async function checkModels() {
     const gpu = deviceFor(m) === 'webgpu';
     const enc = gpu ? (m.includes('large') ? 'encoder_model_fp16' : 'onnx/encoder_model.onnx') : (/small|large/.test(m) ? 'encoder_model_quantized' : 'onnx/encoder_model.onnx');
     const dec = gpu ? 'decoder_model_merged_q4.' : 'decoder_model_merged_quantized';
-    const spkOk = !diarOn() || has('Xenova/wavlm-base-plus-sv', '.onnx');
-    cachedState = cloudOn() ? spkOk : has(m, enc) && has(m, dec) && spkOk;
+    cachedState = cloudOn() || (has(m, enc) && has(m, dec));
   } catch { cachedState = false; }
   if (cachedState) { loadVad(); ensureWorker().catch(() => {}); }
   showModel();

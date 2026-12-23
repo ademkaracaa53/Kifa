@@ -47,7 +47,7 @@ jobs:
           # 3) APK içine gömülen küçük modeller
           mkdir -p android/app/src/main/assets
           curl -fsSL -o android/app/src/main/assets/silero_vad.onnx "$base/asr-models/silero_vad.onnx"
-          curl -fsSL -o android/app/src/main/assets/speaker.onnx "$base/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx"
+          curl -fsSL -o android/app/src/main/assets/speaker.onnx "$base/speaker-recongition-models/wespeaker_en_voxceleb_CAM++_LM.onnx"
           ls -l android/app/src/main/assets android/app/src/main/jniLibs/*
 
       - name: Telefona indirilecek Whisper model adreslerini kontrol et

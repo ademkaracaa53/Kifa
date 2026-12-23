@@ -15,7 +15,7 @@ Toplantı, konferans ve sunumlarda konuşmayı telefonda, internetsiz, noktalama
 - **sherpa-onnx** (k2-fsa, Apache-2.0) — Android çalıştırma katmanı, `v2.0.1` AAR'ı derlemede indirilir.
 - **Silero VAD** — konuşmayı duraklamalardan cümlelere ayırır (APK içinde).
 - **Whisper** (tiny / base / small / turbo, int8) — noktalamalı metin. İlk kullanımda Hugging Face'ten (`csukuangfj/sherpa-onnx-whisper-*`) indirilir.
-- **WeSpeaker ResNet34** — konuşmacı ses izi (APK içinde). Konuşmacılar web sürümündeki yöntemle gruplanır: canlı karar + her 8 cümlede ve durdurunca tüm konuşmaya bakarak yeniden düzenleme.
+- **WeSpeaker CAM++** — konuşmacı ses izi (APK içinde). Konuşmacılar web sürümündeki yöntemle ayrılır: cümle içinde kişi değişince bölme, canlı karar + her 8 cümlede ve durdurunca tüm konuşmaya bakarak yeniden düzenleme.
 - Kayıt bir **ön plan servisi** ile sürer: ekran kapansa da devam eder, bildirimden durdurulabilir.
 - TXT/PDF kaydetme (Android'in kaydet penceresi), paylaşma, kopyalama.
 

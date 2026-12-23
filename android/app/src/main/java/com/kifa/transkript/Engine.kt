@@ -19,12 +19,14 @@ import com.k2fsa.sherpa.onnx.EndpointRule
 import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineRecognizer
 import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OnlineRecognizerResult
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
+import java.io.File
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -138,6 +140,15 @@ object Engine {
     }
 
     // ---------- modeller ----------
+    /**
+     * onnxruntime iş parçacıkları iş beklerken varsayılan olarak çekirdeği boşa döndürür; kapatınca aynı işi
+     * ~%40 daha az işlemciyle yapar (3 iş parçacığında ölçüldü). Ayar sherpa-onnx'e dosyayla verilir.
+     */
+    private fun provider(ctx: Context) = File(ctx.filesDir, "ort.cfg").let {
+        it.writeText("SessionConfig.session.intra_op.allow_spinning=0\n")
+        "cpu:${it.absolutePath}"
+    }
+
     @Synchronized
     private fun ensureModels(ctx: Context, s: Settings) {
         active = s
@@ -161,6 +172,7 @@ object Engine {
                         tokens = Models.path(ctx, Models.NEMO, 3),
                         // akışlı model sürekli çalışır: az çekirdek = az ısınma (güçlü telefonda 3)
                         numThreads = if (Runtime.getRuntime().availableProcessors() >= 8) 3 else 2,
+                        provider = provider(ctx),
                     ),
                     // cümle sonu: konuşmadan sonra 0,8 sn sessizlik. Uzun konuşmayı Silero 14 sn'den sonra ilk kısa
                     // duraklamada böler; 30 sn yalnızca hiç duraklama yoksa (15 sn sözcük ortasından kesiyordu)
@@ -189,6 +201,7 @@ object Engine {
                     tokens = Models.path(ctx, s.model, 2),
                     modelType = "whisper",
                     numThreads = threads,
+                    provider = provider(ctx),
                 ),
             )
             recognizer = OfflineRecognizer(null, cfg)
@@ -208,7 +221,7 @@ object Engine {
             )
         }
         if (s.diar && extractor == null) {
-            extractor = SpeakerEmbeddingExtractor(ctx.assets, SpeakerEmbeddingExtractorConfig(model = Models.SPK_ASSET, numThreads = 2))
+            extractor = SpeakerEmbeddingExtractor(ctx.assets, SpeakerEmbeddingExtractorConfig(model = Models.SPK_ASSET, numThreads = 1))
         }
         modelReady = true
     }
@@ -252,6 +265,13 @@ object Engine {
         return out
     }
 
+    /** Parçayı kişi değişimlerinden böl; ses izi çıkarılamazsa bölmeden döner. */
+    private fun split(s: Settings, x: FloatArray): List<Turn> {
+        val whole = listOf(Turn(0f, x.size / SR.toFloat(), null))
+        if (!s.diar) return whole
+        return try { turns(x, ::embed) } catch (e: Throwable) { Log.e(TAG, "turns", e); whole }
+    }
+
     // ---------- model iş parçacığı ----------
     private fun workerLoop(ctx: Context, s: Settings) {
         try {
@@ -267,6 +287,7 @@ object Engine {
         }
         if (s.nemo) { nemoLoop(s); return }
         var lastInterim = 0L
+        var interimGap = 700L
         var errMsg: String? = null
         while (true) {
             synchronized(life) { if (!recording && mics.get() == 0 && finals.isEmpty()) working = false }
@@ -275,14 +296,15 @@ object Engine {
             if (job != null) {
                 try {
                     val t0 = SystemClock.elapsedRealtime()
-                    val text = transcribeRetry(job.samples)
                     val dur = job.samples.size / SR.toFloat()
-                    val emb = if (s.diar && dur >= 0.8f) embed(job.samples) else null
-                    val took = (SystemClock.elapsedRealtime() - t0) / 1000f
-                    post {
-                        listener?.onInterim(null)
-                        listener?.onText(text, emb, dur, job.session)
+                    for (p in split(s, job.samples)) {   // her kişinin sesini ayrı çevir
+                        val text = transcribeRetry(job.samples.copyOfRange((p.from * SR).toInt(), min(job.samples.size, (p.to * SR).toInt())))
+                        post {
+                            listener?.onInterim(null)
+                            listener?.onText(text, p.emb, p.to - p.from, job.session)
+                        }
                     }
+                    val took = (SystemClock.elapsedRealtime() - t0) / 1000f
                     errMsg = null
                     val left = finals.size
                     status(
@@ -305,7 +327,7 @@ object Engine {
             }
             // boştayken: süren konuşmanın o ana kadarki kısmını çevir (ara metin)
             val now = SystemClock.elapsedRealtime()
-            if (recording && !s.cloud && now - lastInterim > 700) {
+            if (recording && !s.cloud && now - lastInterim > interimGap) {
                 val snap = synchronized(curLock) {
                     if (curLen < SR) null else {
                         val out = FloatArray(curLen); var o = 0
@@ -319,6 +341,8 @@ object Engine {
                         val t = cleanText(transcribe(snap))
                         if (t.isNotEmpty() && finals.isEmpty()) post { listener?.onInterim(t) }
                     } catch (e: Throwable) { Log.e(TAG, "interim", e) }
+                    // ara metin her seferinde baştan çevrilir: işlemci en az yarı zamanda dinlensin (ısınma)
+                    interimGap = max(700L, 2 * (SystemClock.elapsedRealtime() - now))
                 }
             }
         }
@@ -341,8 +365,8 @@ object Engine {
 
     private fun nemoLoop(s: Settings) {
         val rec = online ?: return
-        val st = rec.createStream()
-        st.setOption("language", if (s.lang == "auto") "auto" else s.lang)
+        fun newStream() = rec.createStream().also { it.setOption("language", s.lang) }
+        var st = newStream()
         status("Dinleniyor · anlık (NVIDIA Nemotron)")
         post { listener?.onStateChanged() }
         val seg = ArrayList<FloatArray>()
@@ -350,20 +374,18 @@ object Engine {
         var sess = session
         var last = ""
 
-        fun emit(raw: String) {
-            val text = sentence(cleanText(raw))
+        fun emit(res: OnlineRecognizerResult) {
+            val text = cleanText(res.text)
             val audio = FloatArray(segLen)
             var o = 0
             for (c in seg) { System.arraycopy(c, 0, audio, o, c.size); o += c.size }
             seg.clear(); segLen = 0; last = ""
-            val dur = audio.size / SR.toFloat()
-            val emb = if (text.isNotEmpty() && s.diar && dur >= 0.8f) {
-                try { embed(audio) } catch (e: Throwable) { null }
-            } else null
+            val parts = if (text.isEmpty()) emptyList() else split(s, audio)
+            val texts = if (parts.size > 1) splitWords(words(res.tokens, res.timestamps), parts).map { cleanText(it) } else listOf(text)
             val ss = sess
             post {
                 listener?.onInterim(null)
-                if (text.isNotEmpty()) listener?.onText(text, emb, dur, ss)
+                parts.forEachIndexed { i, p -> if (texts[i].isNotEmpty()) listener?.onText(sentence(texts[i]), p.emb, p.to - p.from, ss) }
             }
         }
 
@@ -373,8 +395,9 @@ object Engine {
             if (segLen == 0) return
             st.acceptWaveform(tail, SR)
             while (rec.isReady(st)) rec.decode(st)
-            emit(rec.getResult(st).text)
-            rec.reset(st)
+            emit(rec.getResult(st))
+            // reset() yerine yeni akış: artan sessizlik sonraki cümlenin sözcük zamanlarını kaydırmasın
+            st.release(); st = newStream()
         }
         val batch = ArrayList<Job>()
         var warned = false
@@ -402,9 +425,10 @@ object Engine {
                 }
                 if (!fed) continue
                 while (rec.isReady(st)) rec.decode(st)
-                val text = rec.getResult(st).text.trim()
+                val res = rec.getResult(st)
+                val text = res.text.trim()
                 if (rec.isEndpoint(st)) {
-                    emit(text)   // modelin kendi cümle sonu (yedek; çok uzun konuşmada)
+                    emit(res)   // modelin kendi cümle sonu (yedek; 30 sn duraksız konuşmada). shortcut: sonraki parçada sözcük zamanı ~0,5 sn kayabilir
                     rec.reset(st)
                 } else if (text != last) {
                     last = text

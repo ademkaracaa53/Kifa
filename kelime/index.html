@@ -191,6 +191,13 @@ h1,h2,h3{font-family:var(--display);font-weight:700;margin:0;letter-spacing:-.01
 .sheet{background:var(--surface);width:100%;max-width:560px;border-radius:22px 22px 0 0;padding:20px 16px calc(env(safe-area-inset-bottom) + 18px);max-height:88vh;overflow-y:auto}
 .toast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:12px;font-size:14px;font-weight:600;z-index:30;max-width:90vw}
 .center{text-align:center}
+.fl{display:block;font-weight:600;font-size:14px;margin-top:12px}
+.fl .answer{margin-top:6px;height:50px;font-size:17px}
+.fl textarea.answer{height:84px;padding:12px 16px;font-size:16px;resize:vertical;line-height:1.4}
+.listen{display:inline-flex;align-items:center;gap:12px;height:72px;padding:0 24px;border-radius:18px;background:var(--accent-soft);color:var(--accent);font-weight:700;font-size:19px}
+.listen svg{width:30px;height:30px}
+.listen.slow{height:72px;padding:0 18px;font-size:15px;background:var(--surface);border:1px solid var(--line);color:var(--ink)}
+.reveal{font-size:22px;font-weight:600;margin-top:16px;min-height:34px}
 .celebrate{font-size:54px;line-height:1;margin:10px 0}
 </style>
 </head>
@@ -216,7 +223,8 @@ h1,h2,h3{font-family:var(--display);font-weight:700;margin:0;letter-spacing:-.01
 'use strict';
 /* ================= sabitler ================= */
 const LEVELS = ['A1','A2','B1','B2','C1'];
-const LEVEL_NAME = {A1:'Başlangıç',A2:'Temel',B1:'Orta',B2:'Orta üstü',C1:'İleri'};
+const LEVEL_NAME = {A1:'Başlangıç',A2:'Temel',B1:'Orta',B2:'Orta üstü',C1:'İleri',MY:'Kendi kelimem'};
+const lvl = o => o.lv==='MY' ? 'Kendi' : o.lv;
 // Aralıklı tekrar: kelime k. kutudayken bir sonraki soru INTERVALS[k] gün sonra gelir.
 // 5. kutudaki (35 gün) sınavı da geçen kelime "öğrenildi" sayılır ve bir daha sorulmaz.
 const INTERVALS = [0, 1, 3, 7, 16, 35];
@@ -229,8 +237,9 @@ const KEY = 'kelime5000.v1';
    ORTA   yeni özellik
    KÜÇÜK  düzeltme ve ufak ayar
    Her güncellemede burayı, CHANGELOG'u ve sw.js içindeki VERSION'ı birlikte değiştir. */
-const APP_VERSION = '1.4.1';
+const APP_VERSION = '1.5.0';
 const CHANGELOG = [
+  ['1.5.0','2026-12-23','Seviye testi ve “bildiklerimi ayıkla”; dinleme sorusu; anlam düzeltme; zor kelimeler turu; kendi kelimeni ekleme; öğrenilen kelime grafiği; haftalık yedek hatırlatıcı.'],
   ['1.4.1','2026-11-18','Sürüm numarası logonun yanında görünüyor; sürüm notları menüye eklendi.'],
   ['1.4.0','2026-11-18','Yeni kelimeler her seviyenin içinde karışık sırayla geliyor (alfabetik değil).'],
   ['1.3.0','2026-11-17','Ana ekrana ekle düğmesi ve ikona basılı tutunca açılan kısayollar (Android).'],
@@ -254,7 +263,7 @@ const shuffle = a => { for(let i=a.length-1;i>0;i--){const j=Math.random()*(i+1)
 const pick = a => a[Math.random()*a.length|0];
 
 /* ================= kelimeler ================= */
-let WORDS = [], BY = Object.create(null), BYLEVEL = {};
+let WORDS = [], BY = Object.create(null), BYLEVEL = {MY:[]};
 async function loadWords(){
   const texts = await Promise.all(LEVELS.map(l => fetch('data/'+l+'.txt').then(r => { if(!r.ok) throw new Error(l); return r.text(); })));
   texts.forEach((t,i) => {
@@ -263,11 +272,35 @@ async function loadWords(){
       const s = line.trim(); if(!s || s[0]==='#') continue;
       const [w,pos,tr,ex] = s.split('|').map(x => (x||'').trim());
       if(!w || !tr || BY[w]) continue;
-      const m = ex ? ex.match(/\[([^\]]+)\]/) : null;
-      const o = {w, pos, tr, ex: m ? ex : '', form: m ? m[1] : w, lv, i: WORDS.length, m1: tr.split(/[,;]/)[0].trim().toLocaleLowerCase('tr')};
+      const o = {w, pos, lv, tr0: tr, ex0: ex||''}; setMeaning(o, tr, ex);
       WORDS.push(o); BY[w] = o; BYLEVEL[lv].push(o);
     }
   });
+}
+
+// Örnek cümlede [köşeli parantez] içindeki biçim boşluk doldurmada sorulur; parantez yoksa cümle kullanılmaz.
+function setMeaning(o, tr, ex){
+  const m = ex ? ex.match(/\[([^\]]+)\]/) : null;
+  o.tr = tr; o.ex = m ? ex : ''; o.form = m ? m[1] : o.w; o.m1 = tr.split(/[,;]/)[0].trim().toLocaleLowerCase('tr');
+}
+// Kullanıcının parantez koymadığı cümlede kelimeyi (ekli hâliyle) bulup paranteze alır.
+function autoBracket(ex, w){
+  if(!ex || ex.includes('[')) return ex;
+  const re = new RegExp('\\b('+w.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'[a-z]*)\\b','i');
+  return re.test(ex) ? ex.replace(re,'[$1]') : ex;
+}
+// Kendi kelimelerini ve anlam düzeltmelerini kelime listesine uygular (açılışta ve yedek yüklenince).
+function applyUser(){
+  for(const o of BYLEVEL.MY) delete BY[o.w];
+  WORDS = WORDS.filter(o=>o.lv!=='MY'); BYLEVEL.MY = [];
+  for(const o of WORDS){ const e=S.edits[o.w]; setMeaning(o, e?e.tr:o.tr0, e?e.ex:o.ex0); }
+  for(const c of S.custom){
+    const w=String(c.w||'').trim(), tr=String(c.tr||'').trim();
+    if(!w || !tr || BY[w]) continue;
+    const o={w, pos:'', lv:'MY', tr0:tr, ex0:String(c.ex||'')}; setMeaning(o, tr, o.ex0);
+    WORDS.push(o); BY[w]=o; BYLEVEL.MY.push(o);
+  }
+  MIX=null;
 }
 
 /* ================= durum ================= */
@@ -276,8 +309,7 @@ function defaults(){ return {v:1, p:{}, days:{}, set:{daily:15, round:20, start:
 function load(){
   try{ S = JSON.parse(localStorage.getItem(KEY)); }catch(e){ S = null; }
   if(!S || typeof S!=='object') S = defaults();
-  S.set = Object.assign(defaults().set, S.set||{}); S.p = S.p||{}; S.days = S.days||{};
-  ensureSeed();
+  load2();
 }
 // Yeni kelimeler her seviyenin içinde karışık sırayla gelir. Sıra kişiye özel bir tohumla
 // belirlenir; böylece karışıktır ama her açılışta değişmez ("sıradaki kelimeler" tutarlı kalır).
@@ -305,7 +337,7 @@ function dueList(now=Date.now()){
 function newOrder(){
   const si = LEVELS.indexOf(S.set.start);
   const lv = LEVELS.slice(si).concat(LEVELS.slice(0,si));
-  const out=[]; for(const l of lv) for(const o of mixedLevel(l)) if(!S.p[o.w]) out.push(o);
+  const out=BYLEVEL.MY.filter(o=>!S.p[o.w]); for(const l of lv) for(const o of mixedLevel(l)) if(!S.p[o.w]) out.push(o);
   return out;
 }
 // Günlük yeni kelime sayısı, birikmiş tekrar yüküne göre otomatik kısılır.
@@ -317,10 +349,11 @@ function newAllowed(dueCount){
 }
 function counts(){
   let learned=0, learning=0; const st=[0,0,0,0,0,0,0]; const lv={};
-  for(const l of LEVELS) lv[l]={t:BYLEVEL[l].length,learned:0,learning:0};
+  for(const l of [...LEVELS,'MY']) lv[l]={t:BYLEVEL[l].length,learned:0,learning:0};
   for(const o of WORDS){ const p=S.p[o.w]; if(!p) continue; if(p.s>=LEARNED){learned++; lv[o.lv].learned++;} else {learning++; lv[o.lv].learning++;} st[Math.min(p.s,6)]++; }
   return {learned, learning, fresh: WORDS.length-learned-learning, st, lv};
 }
+const isHard = w => { const p=S.p[w]; return !!p && p.s<LEARNED && p.x>=2; };
 function streak(){
   let n=0, t=Date.now();
   const has = k => S.days[k] && (S.days[k].r + S.days[k].n) > 0;
@@ -396,11 +429,12 @@ function qType(o, item){
   if(item.isNew || s===0) return 'mc_en_tr';
   if(s===1) return pick(hasEx ? ['mc_tr_en','mc_tr_en','cloze_mc','mc_en_tr'] : ['mc_tr_en','mc_en_tr']);
   if(s===2) return pick(hasEx ? ['letters','letters','cloze_mc'] : ['letters']);
-  if(s===3) return hasEx ? pick(['cloze','cloze','letters']) : 'letters';
-  if(s===4) return hasEx ? pick(['cloze','type']) : 'type';
+  const L = CAN_SPEAK ? ['listen'] : [];
+  if(s===3) return pick(hasEx ? ['cloze','cloze','letters',...L] : ['letters',...L]);
+  if(s===4) return pick(hasEx ? ['cloze','type',...L] : ['type',...L]);
   return hasEx ? pick(['type','cloze_hard']) : 'type';
 }
-const KIND_LABEL = {mc_en_tr:'Anlamını seç', mc_tr_en:'İngilizcesini seç', cloze_mc:'Boşluğa uyan kelimeyi seç', letters:'Eksik harfleri tamamla', cloze:'Boşluğu doldur', cloze_hard:'Boşluğu doldur', type:'İngilizcesini yaz'};
+const KIND_LABEL = {mc_en_tr:'Anlamını seç', mc_tr_en:'İngilizcesini seç', cloze_mc:'Boşluğa uyan kelimeyi seç', letters:'Eksik harfleri tamamla', cloze:'Boşluğu doldur', cloze_hard:'Boşluğu doldur', type:'İngilizcesini yaz', listen:'Duyduğunu yaz'};
 function makeQ(o, item){
   const type=qType(o,item); const q={type,o};
   const posTag = o.pos && POS[o.pos] ? ' <span class="tag">'+POS[o.pos]+'</span>' : '';
@@ -420,6 +454,9 @@ function makeQ(o, item){
     const first = type==='cloze' ? ' · <b>'+esc(o.form[0])+'…</b> ('+o.form.length+' harf)' : '';
     q.prompt = '<div class="qsent">'+blankSentence(o)+'</div><div class="hint">'+esc(o.tr)+first+'</div>';
     q.answer = o.form; q.input = true; q.ph = 'Boşluğa gelen kelime';
+  } else if(type==='listen'){
+    q.prompt = '<div style="display:flex;gap:10px;flex-wrap:wrap"><button class="listen" data-say="'+esc(o.w)+'">'+ICON_SAY+'Dinle</button><button class="listen slow" data-say="'+esc(o.w)+'" data-slow="1">Yavaş</button></div><div class="hint">'+[...o.w].length+' harf'+posTag+'</div>';
+    q.answer = o.w; q.input = true; q.ph = 'Duyduğun kelime';
   } else {
     q.prompt = '<div class="qtr">'+esc(o.tr)+'</div><div class="hint">'+posTag+'</div>';
     q.answer = o.w; q.input = true; q.ph = 'İngilizcesi';
@@ -440,14 +477,14 @@ function checkTyped(q, raw){
 }
 
 /* ================= ses ================= */
-let voice=null;
+let voice=null; const CAN_SPEAK = 'speechSynthesis' in window;
 function pickVoice(){ if(!('speechSynthesis' in window)) return; const vs=speechSynthesis.getVoices(); voice = vs.find(v=>/en[-_]US/i.test(v.lang) && /Samantha|Google|Natural|Enhanced/i.test(v.name)) || vs.find(v=>/en[-_]US/i.test(v.lang)) || vs.find(v=>/^en/i.test(v.lang)) || null; }
 if('speechSynthesis' in window){ pickVoice(); speechSynthesis.onvoiceschanged = pickVoice; }
-function say(text){
+function say(text, rate=.92){
   if(!('speechSynthesis' in window) || !text) return;
-  try{ speechSynthesis.cancel(); const u=new SpeechSynthesisUtterance(text.replace(/[\[\]]/g,'')); u.lang='en-US'; if(voice) u.voice=voice; u.rate=.92; speechSynthesis.speak(u); }catch(e){}
+  try{ speechSynthesis.cancel(); const u=new SpeechSynthesisUtterance(text.replace(/[\[\]]/g,'')); u.lang='en-US'; if(voice) u.voice=voice; u.rate=rate; speechSynthesis.speak(u); }catch(e){}
 }
-document.addEventListener('click', e => { const b=e.target.closest('[data-say]'); if(b){ e.preventDefault(); say(b.dataset.say); } });
+document.addEventListener('click', e => { const b=e.target.closest('[data-say]'); if(b){ e.preventDefault(); say(b.dataset.say, b.dataset.slow ? .55 : .92); } });
 
 /* ================= ekranlar ================= */
 let tab='home';
@@ -492,7 +529,7 @@ function openMenu(){
   const m=document.createElement('nav'); m.className='menu'; m.id='menu'; m.setAttribute('aria-label','Menü');
   m.innerHTML = `<div class="mhead"><span class="mark" aria-hidden="true">eF</span><span class="word"><b style="font-size:18px">eFAM<small class="ver">v${APP_VERSION}</small></b><span lang="en" style="font-size:12px">English</span></span></div>`+
     item('tab:home',TAB_ICONS.home,'Çalış')+item('tab:stats',TAB_ICONS.stats,'İlerleme')+item('tab:words',TAB_ICONS.words,'Kelimeler')+item('tab:settings',TAB_ICONS.settings,'Ayarlar')+
-    '<hr>'+item('how',MI.how,'Nasıl çalışır?')+item('theme',MI.theme,'Tema','<span class="r">'+THEME_NAME[S.set.theme]+'</span>')+item('save',MI.save,'Yedeği indir')+item('ver',MI.ver,'Sürüm notları','<span class="r">v'+APP_VERSION+'</span>')+(canOfferInstall()?item('install',MI.install,'Ana ekrana ekle'):'');
+    '<hr>'+item('how',MI.how,'Nasıl çalışır?')+item('theme',MI.theme,'Tema','<span class="r">'+THEME_NAME[S.set.theme]+'</span>')+item('save',MI.save,'Yedeği kaydet')+item('ver',MI.ver,'Sürüm notları','<span class="r">v'+APP_VERSION+'</span>')+(canOfferInstall()?item('install',MI.install,'Ana ekrana ekle'):'');
   m.onclick=e=>{ const b=e.target.closest('[data-m]'); if(!b) return; const a=b.dataset.m;
     if(a==='theme'){ const order=['auto','light','dark']; S.set.theme=order[(order.indexOf(S.set.theme)+1)%3]; save(); applyTheme(); b.querySelector('.r').textContent=THEME_NAME[S.set.theme]; if(tab==='settings') render(); return; }
     closeMenu();
@@ -525,8 +562,12 @@ function renderHome(){
     let soon=Infinity; for(const o of WORDS){ const p=S.p[o.w]; if(p&&p.s<LEARNED&&p.d<soon) soon=p.d; }
     next = soon<Infinity ? 'Sıradaki tekrar: '+new Date(soon).toLocaleDateString('tr-TR',{weekday:'long',day:'numeric',month:'long'}) : '';
   }
+  const seen=Object.keys(S.p).length, hard=WORDS.filter(o=>isHard(o.w)).length;
+  const needB = seen>=20 && Date.now() >= (S.set.backupNext || (S.created||0)+7*DAY);
+  const bdays = S.set.lastBackup ? Math.floor((Date.now()-S.set.lastBackup)/DAY) : -1;
+  const bcard = needB ? `<section class="card" style="border-color:var(--warn);background:var(--warn-soft)"><h2>Yedek alma zamanı</h2><p class="small" style="margin:-4px 0 12px">${bdays<0?'Henüz hiç yedek almadın.':'Son yedek '+bdays+' gün önce.'} İlerlemen yalnızca bu telefonda; telefon değişir ya da tarayıcı verisi silinirse kaybolur. Yedeği Drive’a, Dosyalar’a ya da kendine mesaj olarak kaydet.</p><button class="btn" id="bk">Yedeği kaydet</button><button class="btn ghost" id="bklater">3 gün sonra hatırlat</button></section>` : '';
   const banner = canOfferInstall() && !S.set.installHide ? `<div class="install"><span class="mark" aria-hidden="true">eF</span><div class="t"><b>Ana ekrana ekle</b>Uygulama gibi tek dokunuşla aç.</div><button class="go" id="inst">Ekle</button><button class="x" id="instx" aria-label="Gizle">×</button></div>` : '';
-  $('#view').innerHTML = banner + `
+  $('#view').innerHTML = banner + bcard + `
   <section class="card hero">
     <div class="muted small">Öğrenilen kelime</div>
     <div><span class="big num">${nf(c.learned)}</span> <span class="of num">/ ${nf(WORDS.length)}</span></div>
@@ -545,6 +586,13 @@ function renderHome(){
     ${due.length>80 ? `<p class="small muted" style="margin:10px 0 0">Biriken tekrar çok olduğu için yeni kelime sayısı otomatik azaltıldı. Önce tekrarları bitir.</p>` : ''}
   </section>
   <section class="card">
+    <h2>Diğer çalışmalar</h2>
+    ${seen<30 ? `<p class="small muted" style="margin:-4px 0 12px">İngilizcen varsa önce seviye testini yap ya da bildiğin kelimeleri ayıkla; bildiğin kelimelerle zaman kaybetmezsin.</p>` : ''}
+    <button class="btn ghost" id="test">🎯 Seviye testi</button>
+    ${c.fresh ? `<button class="btn ghost" id="sift">✂️ Bildiklerimi ayıkla</button>` : ''}
+    ${hard ? `<button class="btn ghost" id="hardgo">💪 Zor kelimeler · ${nf(hard)}</button><p class="small muted" style="margin:8px 0 0">En az 2 kez yanlış yaptığın kelimeler. Pratik turu tekrar takvimini değiştirmez.</p>` : ''}
+  </section>
+  <section class="card">
     <h2>Bugün</h2>
     <div class="row">
       <div class="tile"><b class="num">${nf(t.r+t.n)}</b><span>cevap</span></div>
@@ -556,6 +604,10 @@ function renderHome(){
   const ib=$('#inst'); if(ib) ib.onclick=installApp;
   const ix=$('#instx'); if(ix) ix.onclick=()=>{ S.set.installHide=true; save(); render(); toast('Menüden (☰) her zaman ekleyebilirsin'); };
   const ex=$('#extra'); if(ex) ex.onclick=()=>startRound(5, true);
+  $('#test').onclick=startTest;
+  const sf=$('#sift'); if(sf) sf.onclick=startSift;
+  const hg=$('#hardgo'); if(hg) hg.onclick=startPractice;
+  const bk=$('#bk'); if(bk){ bk.onclick=exportBackup; $('#bklater').onclick=()=>{ S.set.backupNext=Date.now()+3*DAY; save(); render(); }; }
 }
 function renderStats(){
   const c=counts();
@@ -565,6 +617,10 @@ function renderStats(){
   const fc=[]; for(let i=0;i<7;i++){ const end=addDays(Date.now(),i+1); const st=i===0?0:addDays(Date.now(),i); let n=0; for(const o of WORDS){ const p=S.p[o.w]; if(p&&p.s<LEARNED&&p.d<end&&p.d>=st) n++; } fc.push({v:n, wd: i===0?'Bugün':new Date(addDays(Date.now(),i)).toLocaleDateString('tr-TR',{weekday:'short'})}); }
   const fmx=Math.max(1,...fc.map(d=>d.v));
   const hrs = tt/3600;
+  // Öğrenilen kelime sayısının son 30 gündeki gidişi (öğrenildiği güne göre birikimli).
+  const lds=[]; for(const o of WORDS){ const p=S.p[o.w]; if(p&&p.s>=LEARNED) lds.push(p.ld||0); }
+  const curve=[]; for(let i=29;i>=0;i--){ const end=addDays(Date.now(),-i+1), d=new Date(addDays(Date.now(),-i)); curve.push({v:lds.filter(t=>t<end).length, lab: i%5===0 ? String(d.getDate()) : '', k:dayKey(d.getTime())}); }
+  const cmx=Math.max(1,...curve.map(d=>d.v));
   $('#view').innerHTML = `
   <section class="card">
     <div class="row" style="margin-bottom:10px">
@@ -580,7 +636,7 @@ function renderStats(){
   </section>
   <section class="card">
     <h2>Seviyelere göre</h2>
-    ${LEVELS.map(l=>{const v=c.lv[l]; return `<div class="lvl"><div class="lh"><span><b>${l}</b> <span class="muted">${LEVEL_NAME[l]}</span></span><span class="num muted">${nf(v.learned)} / ${nf(v.t)}</span></div><div class="bar"><i style="width:${v.learned/(v.t||1)*100}%;background:var(--l3)"></i><i style="width:${v.learning/(v.t||1)*100}%;background:var(--l1)"></i></div></div>`;}).join('')}
+    ${[...LEVELS,...(c.lv.MY.t?['MY']:[])].map(l=>{const v=c.lv[l]; return `<div class="lvl"><div class="lh"><span><b>${l==='MY'?'Kendi':l}</b> <span class="muted">${LEVEL_NAME[l]}</span></span><span class="num muted">${nf(v.learned)} / ${nf(v.t)}</span></div><div class="bar"><i style="width:${v.learned/(v.t||1)*100}%;background:var(--l3)"></i><i style="width:${v.learning/(v.t||1)*100}%;background:var(--l1)"></i></div></div>`;}).join('')}
     <div class="legend"><span><i style="background:var(--l3)"></i>Öğrenildi</span><span><i style="background:var(--l1)"></i>Öğreniliyor</span></div>
   </section>
   <section class="card">
@@ -594,6 +650,11 @@ function renderStats(){
     <p class="small muted" style="margin:8px 0 0">Günlük cevap sayısı · en yüksek ${nf(mx===1&&!days.some(d=>d.v)?0:mx)}</p>
   </section>
   <section class="card">
+    <h2>Öğrenilen kelime · son 30 gün</h2>
+    <div class="cols" style="gap:2px">${curve.map(d=>`<div title="${d.k}: ${d.v}"><i class="${d.v?'':'z'}" style="height:${d.v/cmx*100}%;background:var(--l3)"></i><span>${d.lab||'&nbsp;'}</span></div>`).join('')}</div>
+    <p class="small muted" style="margin:8px 0 0">30 gün önce ${nf(curve[0].v)} → bugün ${nf(curve[29].v)} kelime${curve[29].v>curve[0].v?' · +'+nf(curve[29].v-curve[0].v):''}</p>
+  </section>
+  <section class="card">
     <h2>Önümüzdeki 7 gün</h2>
     <div class="cols">${fc.map(d=>`<div title="${d.v} tekrar"><i class="${d.v?'':'z'}" style="height:${d.v/fmx*100}%;background:var(--l2)"></i><span>${d.wd}</span></div>`).join('')}</div>
     <p class="small muted" style="margin:8px 0 0">Gelecek tekrar sayıları: ${fc.map(d=>d.v).join(' · ')}</p>
@@ -603,9 +664,11 @@ let wf={q:'',lv:'all',st:'all',limit:150};
 function renderWords(){
   $('#view').innerHTML = `
   <input class="search" id="q" type="search" placeholder="İngilizce ya da Türkçe ara" value="${esc(wf.q)}" autocomplete="off" autocapitalize="off" spellcheck="false">
-  <div class="chips" id="lvc">${['all',...LEVELS].map(l=>`<button class="chip" data-lv="${l}" aria-pressed="${wf.lv===l}">${l==='all'?'Tümü':l}</button>`).join('')}</div>
-  <div class="chips" id="stc" style="padding-top:2px">${[['all','Hepsi'],['new','Yeni'],['learning','Öğreniliyor'],['learned','Öğrenildi']].map(([k,v])=>`<button class="chip" data-st="${k}" aria-pressed="${wf.st===k}">${v}</button>`).join('')}</div>
+  <div class="chips" id="lvc">${['all',...LEVELS,...(BYLEVEL.MY.length?['MY']:[])].map(l=>`<button class="chip" data-lv="${l}" aria-pressed="${wf.lv===l}">${l==='all'?'Tümü':l==='MY'?'Kendi':l}</button>`).join('')}</div>
+  <div class="chips" id="stc" style="padding-top:2px">${[['all','Hepsi'],['new','Yeni'],['learning','Öğreniliyor'],['learned','Öğrenildi'],['hard','Zor']].map(([k,v])=>`<button class="chip" data-st="${k}" aria-pressed="${wf.st===k}">${v}</button>`).join('')}</div>
+  <button class="btn sec" id="add" style="margin-top:8px;min-height:46px">+ Kendi kelimeni ekle</button>
   <div id="wl"></div>`;
+  $('#add').onclick=()=>wordForm(null);
   const q=$('#q');
   q.oninput=()=>{ wf.q=q.value; wf.limit=150; drawList(); };
   $('#lvc').onclick=e=>{ const b=e.target.closest('[data-lv]'); if(!b) return; wf.lv=b.dataset.lv; wf.limit=150; renderWords(); };
@@ -614,10 +677,10 @@ function renderWords(){
 }
 function drawList(){
   const q=wf.q.trim().toLocaleLowerCase('tr');
-  const res=WORDS.filter(o=>(wf.lv==='all'||o.lv===wf.lv)&&(wf.st==='all'||status(o.w)===wf.st)&&(!q||o.w.toLowerCase().includes(q)||o.tr.toLocaleLowerCase('tr').includes(q)));
+  const res=WORDS.filter(o=>(wf.lv==='all'||o.lv===wf.lv)&&(wf.st==='all'||(wf.st==='hard'?isHard(o.w):status(o.w)===wf.st))&&(!q||o.w.toLowerCase().includes(q)||o.tr.toLocaleLowerCase('tr').includes(q)));
   const shown=res.slice(0,wf.limit);
   $('#wl').innerHTML = `<p class="small muted" style="margin:6px 2px 0">${nf(res.length)} kelime</p>`+
-    (shown.length?`<div class="list">${shown.map(o=>`<button class="item" data-w="${esc(o.w)}"><span class="dot ${status(o.w)}"></span><span class="m"><span class="w">${esc(o.w)}</span><br><span class="t">${esc(o.tr)}</span></span><span class="tag">${o.lv}</span></button>`).join('')}</div>`:'')+
+    (shown.length?`<div class="list">${shown.map(o=>`<button class="item" data-w="${esc(o.w)}"><span class="dot ${status(o.w)}"></span><span class="m"><span class="w">${esc(o.w)}</span><br><span class="t">${esc(o.tr)}</span></span><span class="tag">${lvl(o)}</span></button>`).join('')}</div>`:'')+
     (res.length>shown.length?`<button class="btn ghost" id="more" style="margin-top:10px">Daha fazla göster</button>`:'');
   $('#wl').onclick=e=>{ const b=e.target.closest('[data-w]'); if(b) wordSheet(BY[b.dataset.w]); };
   const m=$('#more'); if(m) m.onclick=e=>{ e.stopPropagation(); wf.limit+=300; drawList(); };
@@ -627,24 +690,70 @@ function wordSheet(o){
   const info = !p ? 'Henüz çalışılmadı.' : st==='learned' ? 'Öğrenildi'+(p.ld?' · '+new Date(p.ld).toLocaleDateString('tr-TR'):'')+'. Artık sorulmuyor.'
     : p.s+'. kutuda · sıradaki tekrar '+new Date(p.d).toLocaleDateString('tr-TR',{day:'numeric',month:'long'});
   sheet(`
-    <div style="display:flex;align-items:center;gap:12px"><div class="grow"><div class="qword" style="font-size:32px">${esc(o.w)}</div><div class="muted">${o.pos&&POS[o.pos]?POS[o.pos]+' · ':''}${o.lv} ${LEVEL_NAME[o.lv]}</div></div><button class="say" data-say="${esc(o.w)}" aria-label="Dinle">${ICON_SAY}</button></div>
+    <div style="display:flex;align-items:center;gap:12px"><div class="grow"><div class="qword" style="font-size:32px">${esc(o.w)}</div><div class="muted">${o.pos&&POS[o.pos]?POS[o.pos]+' · ':''}${o.lv==='MY'?'':o.lv+' '}${LEVEL_NAME[o.lv]}${S.edits[o.w]?' · düzeltildi':''}</div></div><button class="say" data-say="${esc(o.w)}" aria-label="Dinle">${ICON_SAY}</button></div>
     <p style="font-size:18px;margin:14px 0 6px"><b>${esc(o.tr)}</b></p>
     ${o.ex?`<p class="ex" style="margin:0 0 4px">${exampleHtml(o)} <button class="say" style="width:32px;height:32px" data-say="${esc(o.ex)}" aria-label="Cümleyi dinle">${ICON_SAY}</button></p>`:''}
     <p class="small muted" style="margin:12px 0 16px">${esc(info)}${p?` Doğru ${p.c} · yanlış ${p.x}.`:''}</p>
     ${st!=='learned'?`<button class="btn sec" data-act="known">Bunu zaten biliyorum, öğrenildi say</button>`:''}
+    <button class="btn ghost" data-act="edit">✏️ Anlamı düzenle</button>
     ${p?`<button class="btn ghost" data-act="reset">İlerlemeyi sıfırla (yeniden öğren)</button>`:''}
+    ${o.lv==='MY'?`<button class="btn danger" data-act="del">Kelimeyi sil</button>`:''}
     <button class="btn ghost" data-act="close">Kapat</button>`, act=>{
+      if(act==='edit') return wordForm(o);
+      if(act==='del'){ if(!confirm('“'+o.w+'” silinsin mi?')) return; S.custom=S.custom.filter(c=>c.w!==o.w); delete S.p[o.w]; applyUser(); save(); toast('Silindi'); }
       if(act==='known'){ const now=Date.now(); S.p[o.w]=Object.assign(S.p[o.w]||{r:0,c:0,x:0,f:now,l:now},{s:LEARNED,d:0,ld:now,k:1}); save(); toast('“'+o.w+'” öğrenildi olarak işaretlendi'); }
       if(act==='reset'){ delete S.p[o.w]; save(); toast('Sıfırlandı'); }
       closeSheet(); render();
     });
 }
+// Kendi kelimeni ekleme (o yoksa) ya da bir kelimenin anlamını/örneğini düzeltme.
+function wordForm(o){
+  const isNew=!o;
+  sheet(`<h2 style="font-size:22px;margin-bottom:4px">${isNew?'Kelime ekle':'Anlamı düzenle'}</h2>
+    ${isNew?'<label class="fl">İngilizcesi<input class="answer" id="e-w" autocapitalize="off" autocorrect="off" spellcheck="false"></label>':`<div class="qword" style="font-size:28px;margin-top:8px">${esc(o.w)}</div>`}
+    <label class="fl">Türkçe anlamı<input class="answer" id="e-tr" value="${esc(o?o.tr:'')}"></label>
+    <label class="fl">Örnek cümle <span class="muted" style="font-weight:400">(isteğe bağlı)</span><textarea class="answer" id="e-ex" autocapitalize="sentences" spellcheck="false">${esc(o?o.ex:'')}</textarea></label>
+    <p class="small muted" style="margin:8px 0 14px">Boşluk doldurmada sorulacak kelimeyi [köşeli parantez] içine yaz. Yazmazsan cümlede kelime otomatik bulunur. Virgülle birden çok anlam yazabilirsin; ilk anlam esas alınır.</p>
+    <button class="btn" data-act="ok">Kaydet</button>
+    ${!isNew && S.edits[o.w] ? '<button class="btn ghost" data-act="revert">Orijinal anlama dön</button>' : ''}
+    <button class="btn ghost" data-act="close">Vazgeç</button>`, act=>{
+      if(act==='close') return closeSheet();
+      if(act==='revert'){ delete S.edits[o.w]; applyUser(); save(); closeSheet(); render(); toast('Orijinal anlam geri geldi'); return; }
+      if(act!=='ok') return;
+      const w = isNew ? $('#e-w').value.trim().replace(/\s+/g,' ') : o.w;
+      const tr = $('#e-tr').value.trim().replace(/\s+/g,' ');
+      const ex = autoBracket($('#e-ex').value.trim().replace(/\s+/g,' '), w);
+      if(!w || !tr){ toast('İngilizcesini ve Türkçe anlamını yaz'); return; }
+      if(/[|\[\]]/.test(w+tr)){ toast('Kelimede ve anlamda | [ ] işaretleri kullanılamaz'); return; }
+      if(ex && !/\[[^\]]+\]/.test(ex)){ toast('Cümlede “'+w+'” bulunamadı; sorulacak kelimeyi [ ] içine al'); return; }
+      if(isNew){
+        if(BY[w]){ toast('“'+w+'” zaten listede'); return; }
+        S.custom.push({w, tr, ex, at:Date.now()});
+      } else if(o.lv==='MY'){
+        Object.assign(S.custom.find(c=>String(c.w).trim()===o.w)||{}, {tr, ex});
+      } else if(tr===o.tr0 && ex===o.ex0) delete S.edits[o.w];
+      else S.edits[o.w] = {tr, ex};
+      applyUser(); save(); closeSheet(); render();
+      toast(isNew ? '“'+w+'” eklendi; yeni kelimelerden önce gelir' : 'Kaydedildi');
+    });
+  setTimeout(()=>{ const f=$(isNew?'#e-w':'#e-tr'); if(f) f.focus(); },60);
+}
 const HOW_HTML = `    <p>Uygulama <b>aralıklı tekrar</b> (Leitner kutuları) kullanır: unutma eğrisine göre, bir kelimeyi tam unutmak üzereyken tekrar sorar. Her doğru cevap kelimeyi bir sonraki kutuya taşır ve sonraki soru daha geç gelir:</p>
     <ol><li>Yeni kelime: tanıtım + aynı turda test</li><li>1. kutu → 1 gün sonra</li><li>2. kutu → 3 gün sonra</li><li>3. kutu → 7 gün sonra</li><li>4. kutu → 16 gün sonra</li><li>5. kutu → 35 gün sonra (son sınav)</li></ol>
     <p>5. kutudaki sınavı da geçen kelime <b>öğrenildi</b> sayılır ve bir daha sorulmaz. Yanlış cevap kelimeyi 2 kutu geri gönderir ve aynı turda yeniden sorulur.</p>
-    <p>Sorular kutuya göre zorlaşır: önce <b>çoktan seçmeli</b>, sonra <b>eksik harf tamamlama</b>, <b>cümlede boşluk doldurma</b> ve en sonda <b>elle yazma</b>. Kelimeyi tanımaktan hatırlamaya geçersin.</p>
+    <p>Sorular kutuya göre zorlaşır: önce <b>çoktan seçmeli</b>, sonra <b>eksik harf tamamlama</b>, <b>cümlede boşluk doldurma</b> <b>dinleyip yazma</b> ve en sonda <b>elle yazma</b>. Kelimeyi tanımaktan hatırlamaya geçersin.</p>
     <p>Süre gerçek zamana göre işler: birkaç gün girmezsen tekrarlar birikir ve en gecikmiş olanlar önce gelir. Uzun aradan sonra hâlâ hatırladığın kelime bir kutu fazla atlar.</p>`;
-function exportBackup(){ const b=new Blob([JSON.stringify(S)],{type:'application/json'}); const a=document.createElement('a'); a.href=URL.createObjectURL(b); a.download='efam-english-yedek-'+dayKey()+'.json'; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),2000); toast('Yedek indirildi'); }
+async function exportBackup(){
+  const name='efam-english-yedek-'+dayKey()+'.json', json=JSON.stringify(S);
+  const done=msg=>{ S.set.lastBackup=Date.now(); S.set.backupNext=Date.now()+7*DAY; save(); toast(msg); if(tab==='home' && !R) render(); };
+  // Telefonda paylaşım menüsü açılır: Drive, Dosyalar, WhatsApp vb. yere kaydedilebilir.
+  try{
+    const file=new File([json],name,{type:'application/json'});
+    if(navigator.canShare && navigator.canShare({files:[file]})){ await navigator.share({files:[file], title:'eFAM English yedek'}); return done('Yedek kaydedildi'); }
+  }catch(e){ if(e && e.name==='AbortError') return; }
+  const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([json],{type:'application/json'})); a.download=name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+  done('Yedek indirildi');
+}
 function renderSettings(){
   const s=S.set;
   const opt=(arr,v)=>arr.map(([k,l])=>`<option value="${k}" ${String(k)===String(v)?'selected':''}>${l}</option>`).join('');
@@ -662,8 +771,8 @@ ${HOW_HTML}
   </section>
   <section class="card">
     <h2>Yedek</h2>
-    <p class="small muted" style="margin:-4px 0 12px">İlerleme yalnızca bu cihazda, tarayıcı deposunda tutulur. Ara sıra yedek al.</p>
-    <button class="btn sec" id="exp">Yedeği indir</button>
+    <p class="small muted" style="margin:-4px 0 12px">İlerleme yalnızca bu cihazda, tarayıcı deposunda tutulur. Uygulama haftada bir yedek hatırlatır.${S.set.lastBackup?' Son yedek: '+new Date(S.set.lastBackup).toLocaleDateString('tr-TR',{day:'numeric',month:'long'})+'.':''}</p>
+    <button class="btn sec" id="exp">Yedeği kaydet</button>
     <button class="btn ghost" id="imp">Yedekten geri yükle</button>
     <input type="file" id="impf" accept="application/json,.json" hidden>
     <button class="btn danger" id="wipe">Tüm ilerlemeyi sil</button>
@@ -675,9 +784,13 @@ ${HOW_HTML}
   $('#exp').onclick=exportBackup;
   $('#imp').onclick=()=>$('#impf').click();
   $('#impf').onchange=e=>{ const f=e.target.files[0]; if(!f) return; f.text().then(t=>{ const o=JSON.parse(t); if(!o||typeof o.p!=='object') throw 0; S=o; load2(); save(); toast('Yedek yüklendi'); render(); }).catch(()=>toast('Bu dosya geçerli bir yedek değil')); };
-  $('#wipe').onclick=()=>{ if(confirm('Tüm ilerleme silinsin mi? Bu geri alınamaz.')){ const set=S.set; S=defaults(); S.set=set; ensureSeed(); save(); toast('İlerleme silindi'); render(); } };
+  $('#wipe').onclick=()=>{ if(confirm('Tüm ilerleme silinsin mi? Bu geri alınamaz.')){ const old=S; S=defaults(); S.set=old.set; S.custom=old.custom; S.edits=old.edits; load2(); save(); toast('İlerleme silindi'); render(); } };
 }
-function load2(){ S.set=Object.assign(defaults().set,S.set||{}); S.p=S.p||{}; S.days=S.days||{}; ensureSeed(); }
+function load2(){
+  S.set=Object.assign(defaults().set,S.set||{}); S.p=S.p||{}; S.days=S.days||{};
+  S.edits = S.edits && typeof S.edits==='object' ? S.edits : {}; S.custom = Array.isArray(S.custom) ? S.custom : [];
+  ensureSeed(); if(WORDS.length) applyUser();
+}
 function applyTheme(){ const t=S.set.theme; if(t==='auto') document.documentElement.removeAttribute('data-theme'); else document.documentElement.setAttribute('data-theme',t); }
 
 /* ------- alt panel / bildirim ------- */
@@ -707,11 +820,81 @@ function startRound(extraNew, extraOnly){
   news.forEach((o,i)=>{ const pos=Math.round((i+1)*(q.length+news.length)/(news.length+1))-1; q.splice(Math.min(pos,q.length),0,{w:o.w,kind:'intro'}); });
   if(!q.length){ toast('Şu an çalışılacak kelime yok'); return; }
   R = {q, total:q.filter(x=>x.kind==='q').length + news.length, done:0, good:0, bad:0, learned:[], up:0, usedNew:new Set(news.map(o=>o.w)), pool:fresh.slice(nNew), last:Date.now(), extra:extraOnly};
-  $('#study').hidden=false; document.body.style.overflow='hidden';
-  next();
+  openStudy(); next();
 }
+function openStudy(){ $('#study').hidden=false; document.body.style.overflow='hidden'; }
+function startPractice(){
+  const list = WORDS.filter(o=>isHard(o.w)).sort((a,b)=>S.p[b.w].x-S.p[a.w].x).slice(0,S.set.round);
+  if(!list.length){ toast('Zor kelime yok'); return; }
+  const q = shuffle(list).map(o=>({w:o.w, kind:'q', practice:true}));
+  R = {q, total:q.length, done:0, good:0, bad:0, learned:[], up:0, usedNew:new Set(), pool:[], last:Date.now(), extra:true};
+  openStudy(); next();
+}
+/* ------- seviye testi ------- */
+// Her seviyeden 8 rastgele kelime; 6'dan azını bilince test durur ve o seviye önerilir. Test puan vermez.
+const TEST_N = 8, TEST_PASS = 6;
+let T=null, F=null;
+function ohead(pct, txt){
+  return `<div class="shead"><button class="close" id="x" aria-label="Kapat"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button><div class="bar"><i style="width:${pct}%;background:var(--accent)"></i></div><span class="small muted num">${txt}</span></div>`;
+}
+function startTest(){ T={li:0, res:[]}; openStudy(); testLevel(); }
+function testLevel(){ T.words=shuffle(BYLEVEL[LEVELS[T.li]].slice()).slice(0,TEST_N); T.n=0; T.ok=0; testAsk(); }
+function testAsk(){
+  const l=LEVELS[T.li], o=T.words[T.n];
+  const ch=shuffle([o.tr, ...distractors(o,3,x=>x.tr).map(x=>x.tr)]).concat(['Bilmiyorum']);
+  $('#sview').innerHTML = ohead((T.li*TEST_N+T.n)/(LEVELS.length*TEST_N)*100, l+' · '+(T.n+1)+'/'+TEST_N)+`
+  <div class="qkind">Seviye testi · ${l} ${LEVEL_NAME[l]}</div>
+  <div class="qword">${esc(o.w)}</div>
+  <div class="choices">${ch.map((c,i)=>`<button class="choice" data-i="${i}" ${i===4?'style="color:var(--muted)"':''}>${esc(c)}</button>`).join('')}</div>`;
+  $('#x').onclick=endRound;
+  let done=false;
+  document.querySelectorAll('.choice').forEach(b=>b.onclick=()=>{
+    if(done) return; done=true;
+    const ok=ch[+b.dataset.i]===o.tr; if(ok) T.ok++;
+    document.querySelectorAll('.choice').forEach(x=>{ if(ch[+x.dataset.i]===o.tr) x.classList.add('ok'); else if(x===b) x.classList.add('no'); });
+    setTimeout(()=>{ if(!T) return; T.n++;
+      if(T.n<TEST_N) return testAsk();
+      T.res.push([l,T.ok]);
+      if(T.ok>=TEST_PASS && T.li<LEVELS.length-1){ T.li++; testLevel(); } else testResult();
+    }, ok?450:1100);
+  });
+}
+function testResult(){
+  const fail=T.res.find(r=>r[1]<TEST_PASS), sug=fail?fail[0]:'C1';
+  $('#sview').innerHTML = `
+  <div class="center" style="margin-top:6vh"><div class="celebrate">🎯</div><h1 style="font-size:28px">Önerilen seviye: ${sug}</h1><p class="muted">${LEVEL_NAME[sug]}</p></div>
+  <div class="card" style="margin-top:14px">${T.res.map(([l,n])=>`<div class="lvl"><div class="lh"><span><b>${l}</b> <span class="muted">${LEVEL_NAME[l]}</span></span><span class="num">${n}/${TEST_N}</span></div><div class="bar"><i style="width:${n/TEST_N*100}%;background:${n>=TEST_PASS?'var(--l3)':'var(--warn)'}"></i></div></div>`).join('')}</div>
+  <p class="small muted">Yeni kelimeler ${sug} seviyesinden gelir. Alt seviyelerde bilmediğin kelimeler de var; onları “Bildiklerimi ayıkla” ile hızlıca eleyebilirsin.</p>
+  <div class="grow"></div>
+  <button class="btn" id="use">${sug} seviyesinden başla</button><button class="btn ghost" id="home">Değiştirme</button>`;
+  $('#use').onclick=()=>{ S.set.start=sug; save(); toast('Başlangıç seviyesi: '+sug); endRound(); };
+  $('#home').onclick=endRound;
+}
+
+/* ------- bildiklerimi ayıkla ------- */
+// Henüz görülmemiş kelimeler sırayla gelir; "Biliyorum" denen kelime öğrenildi sayılır ve hiç sorulmaz.
+function startSift(){ F={list:newOrder().filter(o=>o.lv!=='MY'), i:0, known:0, hist:[]}; if(!F.list.length){ F=null; toast('Ayıklanacak yeni kelime yok'); return; } openStudy(); siftShow(); }
+function siftShow(){
+  const o=F.list[F.i];
+  if(!o){ toast(F.known+' kelime öğrenildi sayıldı'); return endRound(); }
+  $('#sview').innerHTML = ohead(F.i/F.list.length*100, nf(F.known)+' ayıklandı')+`
+  <div class="qkind">Bildiklerimi ayıkla · ${lvl(o)}</div>
+  <div style="display:flex;align-items:center;gap:12px"><div class="qword grow">${esc(o.w)}</div><button class="say" data-say="${esc(o.w)}" aria-label="Dinle">${ICON_SAY}</button></div>
+  <div class="hint">${o.pos&&POS[o.pos]?'<span class="tag">'+POS[o.pos]+'</span>':''}</div>
+  <div class="reveal" id="rv"><button class="textlink" style="margin:0;padding:8px 0" id="show">Anlamını göster</button></div>
+  <p class="small muted">“Biliyorum” dediğin kelime öğrenildi sayılır ve bir daha sorulmaz. Emin değilsen “Bilmiyorum” de; normal çalışmada öğretilir.</p>
+  <div class="grow"></div>
+  <div class="actions"><div class="row"><button class="btn sec" id="no">Bilmiyorum</button><button class="btn" id="yes" style="margin-top:0">Biliyorum</button></div>
+  ${F.hist.length?'<button class="textlink" id="undo">↶ Geri al</button>':''}</div>`;
+  $('#x').onclick=()=>{ toast(F.known+' kelime öğrenildi sayıldı'); endRound(); };
+  $('#show').onclick=()=>{ $('#rv').textContent=o.tr; };
+  $('#yes').onclick=()=>{ const now=Date.now(); S.p[o.w]={s:LEARNED,d:0,r:0,c:0,x:0,f:now,l:now,ld:now,k:1}; save(); F.hist.push(o.w); F.known++; F.i++; siftShow(); };
+  $('#no').onclick=()=>{ F.hist.push(null); F.i++; siftShow(); };
+  const u=$('#undo'); if(u) u.onclick=()=>{ const w=F.hist.pop(); if(w){ delete S.p[w]; save(); F.known--; } F.i--; siftShow(); };
+}
+
 function tick(){ const now=Date.now(); dayRec().t += Math.min(now-R.last, 90000)/1000; R.last=now; }
-function endRound(){ $('#study').hidden=true; document.body.style.overflow=''; R=null; render(); }
+function endRound(){ $('#study').hidden=true; document.body.style.overflow=''; R=null; T=null; F=null; render(); }
 function head(){
   const pct = R.total ? Math.min(100, R.done/R.total*100) : 0;
   return `<div class="shead"><button class="close" id="x" aria-label="Turu bitir"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button><div class="bar"><i style="width:${pct}%;background:var(--accent)"></i></div><span class="small muted num">${R.done}/${R.total}</span></div>`;
@@ -725,7 +908,7 @@ function next(){
 }
 function intro(o,item){
   $('#sview').innerHTML = head()+`
-  <div class="qkind">Yeni kelime · ${o.lv}</div>
+  <div class="qkind">Yeni kelime · ${lvl(o)}</div>
   <div style="display:flex;align-items:center;gap:12px"><div class="qword grow">${esc(o.w)}</div><button class="say" data-say="${esc(o.w)}" aria-label="Dinle">${ICON_SAY}</button></div>
   <div class="hint">${o.pos&&POS[o.pos]?'<span class="tag">'+POS[o.pos]+'</span>':''}</div>
   <p class="qtr" style="margin:18px 0 6px">${esc(o.tr)}</p>
@@ -748,7 +931,7 @@ function intro(o,item){
 function ask(o,item){
   const q=makeQ(o,item); R.qq=q;
   $('#sview').innerHTML = head()+`
-  <div class="qkind">${KIND_LABEL[q.type]}${item.retry?' · tekrar':''}</div>
+  <div class="qkind">${KIND_LABEL[q.type]}${item.retry?' · tekrar':item.practice?' · pratik':''}</div>
   ${q.prompt}
   ${q.input ? `<form id="f" autocomplete="off"><input class="answer" id="a" type="text" placeholder="${esc(q.ph)}" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done"></form>`
     : `<div class="choices">${q.choices.map((c,i)=>`<button class="choice" data-i="${i}">${esc(c)}</button>`).join('')}</div>`}
@@ -756,6 +939,7 @@ function ask(o,item){
   <div class="grow"></div>
   <div class="actions" id="acts">${q.input?`<button class="btn" id="check">Kontrol et</button><button class="textlink" id="idk">Bilmiyorum, göster</button>`:''}</div>`;
   bindClose();
+  if(q.type==='listen') setTimeout(()=>say(o.w),250);
   if(q.input){
     const a=$('#a'); setTimeout(()=>a.focus(),60);
     const submit=e=>{ if(e) e.preventDefault(); if(R.answered) return; const v=a.value; if(!norm(v)){ a.focus(); return; } finish(o,item,q,checkTyped(q,v),v); };
@@ -775,7 +959,8 @@ function finish(o,item,q,res,given){
   R.answered=true; tick();
   let moved='';
   if(!item.retry){
-    moved = grade(o,res.r);
+    // Pratik turu kutuyu ve tekrar tarihini değiştirmez; aralıklı tekrar bozulmasın.
+    if(!item.practice) moved = grade(o,res.r);
     if(res.r==='bad') R.bad++; else R.good++;
     if(moved==='learned') R.learned.push(o.w);
     if(moved==='up') R.up++;
@@ -790,7 +975,7 @@ function finish(o,item,q,res,given){
   const cls = res.r==='good'?'ok':res.r==='hard'?'mid':'no';
   const title = res.r==='good' ? (moved==='learned'?'Öğrenildi! Bu kelime artık sorulmayacak.':'Doğru') : res.r==='hard' ? 'Neredeyse' : 'Yanlış';
   const p=S.p[o.w];
-  const boxInfo = item.retry ? 'Pekiştirme sorusu, puanlanmadı.' : moved==='learned' ? '' : p ? (p.s+'. kutu · sonraki tekrar '+(INTERVALS[p.s]===1?'yarın':INTERVALS[p.s]+' gün sonra')) : '';
+  const boxInfo = item.retry ? 'Pekiştirme sorusu, puanlanmadı.' : item.practice ? 'Pratik sorusu; kutusu ve tekrar tarihi değişmedi.' : moved==='learned' ? '' : p ? (p.s+'. kutu · sonraki tekrar '+(INTERVALS[p.s]===1?'yarın':INTERVALS[p.s]+' gün sonra')) : '';
   $('#fb').innerHTML = `<div class="fb ${cls}">
     <div class="ft">${title}</div>
     ${res.note?`<div class="small" style="margin-bottom:6px">${esc(res.note)}</div>`:''}
@@ -839,6 +1024,7 @@ window.__kelime = { answer: () => R && R.qq ? R.qq.answer : null, type: () => R 
 load(); applyTheme();
 $('#ver').textContent='v'+APP_VERSION;
 loadWords().then(()=>{
+  applyUser();
   if(S.set.seenVer && S.set.seenVer!==APP_VERSION) setTimeout(()=>toast('Güncellendi: v'+APP_VERSION+' · notlar ☰ menüsünde'),400);
   if(S.set.seenVer!==APP_VERSION){ S.set.seenVer=APP_VERSION; save(); }
   const q=new URLSearchParams(location.search), t=q.get('tab');

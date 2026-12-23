@@ -27,3 +27,10 @@ Biçim `BÜYÜK.ORTA.KÜÇÜK` (ör. 1.4.1). Numara logonun yanında görünür,
 - **Küçük:** düzeltme ve ufak ayar
 
 Her güncellemede üç yeri birlikte değiştir: `index.html` içindeki `APP_VERSION` ve `CHANGELOG`, `sw.js` içindeki `VERSION` (`kelime-v` + aynı numara). Böylece telefonlar yeni sürümü alır.
+
+## Android APK
+`kelime-android/` klasörü, aynı web uygulamasını APK içinde internetsiz açan küçük bir Android kabuğu. `kelime/` her değiştiğinde GitHub Actions (“eFAM English APK”) APK'yı yeniden derler. Ana daldaki derleme şu adrese konur:
+
+https://github.com/ademkaracaa53/Kifa/releases/download/efam-english-latest/eFAM-English.apk
+
+APK sürüm adı `APP_VERSION`'dan okunur. Seslendirme Android'in kendi sesiyle, yedek paylaşma menüsüyle yapılır. APK'daki ilerleme tarayıcıdaki sürümden ayrıdır; taşımak için yedek al ve diğerine yükle.

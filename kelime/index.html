@@ -237,8 +237,9 @@ const KEY = 'kelime5000.v1';
    ORTA   yeni özellik
    KÜÇÜK  düzeltme ve ufak ayar
    Her güncellemede burayı, CHANGELOG'u ve sw.js içindeki VERSION'ı birlikte değiştir. */
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.5.1';
 const CHANGELOG = [
+  ['1.5.1','2026-12-23','Android APK desteği: seslendirme, yedek paylaşma ve geri tuşu uygulama içinde çalışıyor.'],
   ['1.5.0','2026-12-23','Seviye testi ve “bildiklerimi ayıkla”; dinleme sorusu; anlam düzeltme; zor kelimeler turu; kendi kelimeni ekleme; öğrenilen kelime grafiği; haftalık yedek hatırlatıcı.'],
   ['1.4.1','2026-11-18','Sürüm numarası logonun yanında görünüyor; sürüm notları menüye eklendi.'],
   ['1.4.0','2026-11-18','Yeni kelimeler her seviyenin içinde karışık sırayla geliyor (alfabetik değil).'],
@@ -477,10 +478,12 @@ function checkTyped(q, raw){
 }
 
 /* ================= ses ================= */
-let voice=null; const CAN_SPEAK = 'speechSynthesis' in window;
+let voice=null; const APP = window.AndroidApp; // Android APK içinde çalışırken var
+const CAN_SPEAK = !!APP || 'speechSynthesis' in window;
 function pickVoice(){ if(!('speechSynthesis' in window)) return; const vs=speechSynthesis.getVoices(); voice = vs.find(v=>/en[-_]US/i.test(v.lang) && /Samantha|Google|Natural|Enhanced/i.test(v.name)) || vs.find(v=>/en[-_]US/i.test(v.lang)) || vs.find(v=>/^en/i.test(v.lang)) || null; }
 if('speechSynthesis' in window){ pickVoice(); speechSynthesis.onvoiceschanged = pickVoice; }
 function say(text, rate=.92){
+  if(APP && text){ APP.speak(text.replace(/[\[\]]/g,''), rate); return; }
   if(!('speechSynthesis' in window) || !text) return;
   try{ speechSynthesis.cancel(); const u=new SpeechSynthesisUtterance(text.replace(/[\[\]]/g,'')); u.lang='en-US'; if(voice) u.voice=voice; u.rate=rate; speechSynthesis.speak(u); }catch(e){}
 }
@@ -495,7 +498,7 @@ function setTab(t){
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>setTab(b.dataset.tab));
 /* ------- ana ekrana ekleme ------- */
 let installEvt=null;
-const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const isStandalone = () => !!APP || matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform==='MacIntel' && navigator.maxTouchPoints>1);
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt=e; if(tab==='home' && WORDS.length) render(); });
 window.addEventListener('appinstalled', () => { installEvt=null; S.set.installHide=true; save(); toast('eFAM English ana ekrana eklendi'); if(WORDS.length) render(); });
@@ -746,6 +749,7 @@ const HOW_HTML = `    <p>Uygulama <b>aralıklı tekrar</b> (Leitner kutuları) k
 async function exportBackup(){
   const name='efam-english-yedek-'+dayKey()+'.json', json=JSON.stringify(S);
   const done=msg=>{ S.set.lastBackup=Date.now(); S.set.backupNext=Date.now()+7*DAY; save(); toast(msg); if(tab==='home' && !R) render(); };
+  if(APP){ APP.shareFile(name, json); return done('Yedek hazır, kaydedeceğin yeri seç'); }
   // Telefonda paylaşım menüsü açılır: Drive, Dosyalar, WhatsApp vb. yere kaydedilebilir.
   try{
     const file=new File([json],name,{type:'application/json'});
@@ -1033,7 +1037,15 @@ loadWords().then(()=>{
   if(q.toString()) history.replaceState(null,'',location.pathname);
 }).catch(err=>{ $('#view').innerHTML='<div class="card"><b>Kelime listesi yüklenemedi.</b><p class="muted small">Uygulamayı bir web sunucusu üzerinden aç (dosyayı doğrudan açınca tarayıcı veri dosyalarını okuyamaz). '+esc(err.message)+'</p></div>'; });
 document.addEventListener('visibilitychange',()=>{ if(!document.hidden && !R && WORDS.length) render(); });
-if('serviceWorker' in navigator && location.protocol!=='file:') navigator.serviceWorker.register('sw.js').catch(()=>{});
+// Android geri tuşu: açık pencereyi kapatır; işlenmezse false döner ve uygulama kapanır.
+window.__back = () => {
+  if($('#sheet')){ closeSheet(); return true; }
+  if($('#menu')){ closeMenu(); return true; }
+  if(!$('#study').hidden){ if(R) tick(); save(); endRound(); return true; }
+  if(tab!=='home'){ setTab('home'); return true; }
+  return false;
+};
+if(!APP && 'serviceWorker' in navigator && location.protocol!=='file:') navigator.serviceWorker.register('sw.js').catch(()=>{});
 })();
 </script>
 </body>

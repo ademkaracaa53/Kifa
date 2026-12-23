@@ -1,0 +1,63 @@
+name: eFAM English APK
+
+# kelime/ (web uygulaması) ya da kelime-android/ değişince APK yeniden derlenir.
+# Ana dalda derlenen APK "efam-english-latest" sürümüne konur; telefondan oradan indirilir.
+on:
+  push:
+    paths:
+      - "kelime/**"
+      - "kelime-android/**"
+      - ".github/workflows/efam-english-apk.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Web uygulamasını APK içine kopyala
+        run: |
+          set -e
+          a=kelime-android/app/src/main/assets
+          mkdir -p $a/kelime
+          cp -r kelime/index.html kelime/manifest.webmanifest kelime/data kelime/*.png $a/kelime/
+          cp *.woff2 $a/
+          ls -R $a | head -40
+
+      - name: APK derle
+        run: gradle -p kelime-android assembleRelease --no-daemon --stacktrace
+
+      - name: APK'yı adlandır
+        run: |
+          cp kelime-android/app/build/outputs/apk/release/app-release.apk eFAM-English.apk
+          ls -lh eFAM-English.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eFAM-English-apk
+          path: eFAM-English.apk
+
+      - name: Ana daldaysa "efam-english-latest" sürümüne koy
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(grep -oP "APP_VERSION = '\K[0-9.]+" kelime/index.html)
+          gh release delete efam-english-latest --yes --cleanup-tag || true
+          gh release create efam-english-latest eFAM-English.apk \
+            --target "$GITHUB_SHA" \
+            --title "eFAM English Android v$v" \
+            --notes "eFAM English v$v (derleme #${GITHUB_RUN_NUMBER}). Telefonda eFAM-English.apk dosyasını indirip aç. İlk kurulumda 'bilinmeyen uygulamaları yükle' izni istenir. Yeni sürüm eskisinin üzerine kurulur, ilerleme silinmez."

@@ -42,8 +42,13 @@ object Controller : Engine.Listener {
     val recLang get() = if (trOn) Translate.source(trDir) else lang
     val model get() = prefs.getString("model", Models.DEFAULT)!!
     val maxSpk get() = prefs.getInt("maxSpk", 0)
-    val cloud get() = prefs.getString("engine", "local") == "cloud"
-    val nemo get() = prefs.getString("engine", "local") == "nemo"
+    /** Seçilmediyse Nemotron (anlık, Türkçede Whisper'dan doğru); 4 GB'tan az bellekte Whisper. */
+    val engine: String get() = prefs.getString("engine", null) ?: if (ram >= 3_500_000_000L) "nemo" else "local"
+    private val ram by lazy {
+        android.app.ActivityManager.MemoryInfo().also { (app.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).getMemoryInfo(it) }.totalMem
+    }
+    val cloud get() = engine == "cloud"
+    val nemo get() = engine == "nemo"
     /** İndirilmesi gereken cihaz modeli: Nemotron ya da seçili Whisper */
     val modelKey get() = if (nemo) Models.NEMO else model
     val cloudUrl get() = prefs.getString("cloudUrl", "")!!

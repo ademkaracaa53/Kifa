@@ -27,12 +27,15 @@ import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
 private const val TAG = "Transkript"
 private const val SR = 16000
+private const val WIN = 512            // Silero penceresi (32 ms)
+private const val PRE = SR * 2 / 5     // konuşma başından önce modele verilen ses
 
 class Settings(
     val model: String, val lang: String, val diar: Boolean,
@@ -63,12 +66,15 @@ object Engine {
     @Volatile var recording = false; private set
     @Volatile var working = false; private set      // model iş parçacığı hâlâ çalışıyor (kalan cümleler)
     @Volatile var modelReady = false; private set
+    /** Hâlâ ses teslim eden mikrofon iş parçacıkları: bitmeden model iş parçacığı kapanmasın (son cümle kaybolur). */
+    private val mics = AtomicInteger(0)
+    private var micThread: Thread? = null
     var startedAt = 0L; private set
     var session = 0; private set
 
     private var recognizer: OfflineRecognizer? = null
     private var online: OnlineRecognizer? = null   // NVIDIA Nemotron (akışlı)
-    private var vad: Vad? = null
+    @Volatile private var vad: Vad? = null
     private var extractor: SpeakerEmbeddingExtractor? = null
     private var loadedKey = ""
 
@@ -103,13 +109,25 @@ object Engine {
             active = s
             session++
             recording = true; working = true
+            mics.incrementAndGet()
         }
         startedAt = SystemClock.elapsedRealtime()
         synchronized(curLock) { cur.clear(); curLen = 0 }
         post { listener?.onStateChanged() }
         val sess = session
         if (!reuse) Thread({ workerLoop(app, s) }, "transkript-model").start()
-        Thread({ recordLoop(app, sess) }, "transkript-mic").start()
+        val prev = micThread
+        micThread = Thread({
+            try {
+                prev?.join()   // önceki kayıt son sesini teslim etsin (aynı VAD'ı kullanıyorlar)
+                recordLoop(sess)
+            } catch (e: Throwable) {
+                Log.e(TAG, "mic", e)
+                recording = false
+                status("Mikrofon hatası: ${e.message}", true)
+                post { listener?.onStateChanged() }
+            } finally { mics.decrementAndGet() }
+        }, "transkript-mic").also { it.start() }
         return true
     }
 
@@ -144,11 +162,12 @@ object Engine {
                         // akışlı model sürekli çalışır: az çekirdek = az ısınma (güçlü telefonda 3)
                         numThreads = if (Runtime.getRuntime().availableProcessors() >= 8) 3 else 2,
                     ),
-                    // cümle sonu: konuşmadan sonra 0,8 sn sessizlik ya da 15 sn'lik cümle
+                    // cümle sonu: konuşmadan sonra 0,8 sn sessizlik. Uzun konuşmayı Silero 14 sn'den sonra ilk kısa
+                    // duraklamada böler; 30 sn yalnızca hiç duraklama yoksa (15 sn sözcük ortasından kesiyordu)
                     endpointConfig = EndpointConfig(
                         rule1 = EndpointRule(false, 2.4f, 0.0f),
                         rule2 = EndpointRule(true, 0.8f, 0.0f),
-                        rule3 = EndpointRule(false, 0.0f, 15.0f),
+                        rule3 = EndpointRule(false, 0.0f, 30.0f),
                     ),
                     enableEndpoint = true,
                     decodingMethod = "greedy_search",
@@ -208,6 +227,18 @@ object Engine {
         return text
     }
 
+    /** Bağlantı kopunca cümle kaybolmasın: internet gelene kadar aralıklarla yeniden dene. */
+    private fun transcribeRetry(samples: FloatArray): String {
+        var tries = 0
+        while (true) {
+            try { return transcribe(samples) } catch (e: java.io.IOException) {
+                if ((e as? Cloud.CloudError)?.fatal == true || ++tries > (if (recording) 20 else 5)) throw e
+                status("Bulut: ${e.message} · ${finals.size + 1} cümle bekliyor, yeniden denenecek", true)
+                Thread.sleep(min(15000L, 3000L * tries))
+            }
+        }
+    }
+
     private fun embed(samples: FloatArray): FloatArray? {
         val ex = extractor ?: return null
         // ses izi için 6 sn yeterli; uzun bölümde ortadaki kısmı al
@@ -238,13 +269,13 @@ object Engine {
         var lastInterim = 0L
         var errMsg: String? = null
         while (true) {
-            synchronized(life) { if (!recording && finals.isEmpty()) { working = false } }
+            synchronized(life) { if (!recording && mics.get() == 0 && finals.isEmpty()) working = false }
             if (!working) break
             val job = finals.poll(150, TimeUnit.MILLISECONDS)
             if (job != null) {
                 try {
                     val t0 = SystemClock.elapsedRealtime()
-                    val text = transcribe(job.samples)
+                    val text = transcribeRetry(job.samples)
                     val dur = job.samples.size / SR.toFloat()
                     val emb = if (s.diar && dur >= 0.8f) embed(job.samples) else null
                     val took = (SystemClock.elapsedRealtime() - t0) / 1000f
@@ -349,7 +380,7 @@ object Engine {
         var warned = false
         try {
             while (true) {
-                synchronized(life) { if (!recording && finals.isEmpty()) working = false }
+                synchronized(life) { if (!recording && mics.get() == 0 && finals.isEmpty()) working = false }
                 if (!working) break
                 val first = finals.poll(150, TimeUnit.MILLISECONDS) ?: continue
                 batch.clear(); batch.add(first); finals.drainTo(batch)
@@ -396,83 +427,113 @@ object Engine {
 
     // ---------- mikrofon iş parçacığı ----------
     @SuppressLint("MissingPermission")
-    private fun recordLoop(ctx: Context, sess: Int) {
+    private fun openMic(): AudioRecord? {
         // VOICE_RECOGNITION: görüşme modu işlemesi (yankı engelleme vb.) olmadan ham ses
         val minBuf = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        // 4 sn'lik tampon: telefon bir an meşgul olsa da ses atlanmasın
         val ar = try {
-            AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, max(minBuf, SR))
-        } catch (e: Throwable) { null }
-        if (ar == null || ar.state != AudioRecord.STATE_INITIALIZED) {
+            AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, max(minBuf, SR * 2 * 4))
+        } catch (e: Throwable) { return null }
+        if (ar.state != AudioRecord.STATE_INITIALIZED) { ar.release(); return null }
+        ar.startRecording()
+        return ar
+    }
+
+    private fun recordLoop(sess: Int) {
+        var ar = openMic() ?: run {
             recording = false
             status("Mikrofon açılamadı. Mikrofon iznini kontrol edin.", true)
             post { listener?.onStateChanged() }
             return
         }
         // modeller yüklenene kadar konuşmalar bekletilir (kaybolmaz)
-        val early = ArrayList<FloatArray>()
-        ar.startRecording()
+        val early = ArrayDeque<FloatArray>()
+        val gate = Gate(sess, active?.nemo == true)
         val buf = ShortArray(SR / 10)   // 100 ms
-        val pre = ArrayDeque<FloatArray>()   // konuşma başlangıcından önceki ~0,4 sn
-        var preLen = 0
-        var pending = FloatArray(0)
-        var inSpeech = false
         var lastLevel = 0L
+        var zeros = 0
+        var muted = false
         try {
             while (recording) {
                 val n = ar.read(buf, 0, buf.size)
-                if (n <= 0) continue
+                if (n < 0) {
+                    // ses aygıtı değişti/koptu (ör. kulaklık çıkarıldı): yeniden aç
+                    Log.w(TAG, "AudioRecord.read = $n")
+                    ar.release()
+                    Thread.sleep(300)
+                    ar = openMic() ?: throw IllegalStateException("mikrofon bağlantısı kesildi")
+                    continue
+                }
+                if (n == 0) continue
                 val x = FloatArray(n) { buf[it] / 32768f }
                 var e = 0.0; for (v in x) e += v * v
+                // Android, mikrofonu başka uygulama (arama, toplantı) alınca bize tam sessizlik verir
+                if (e == 0.0) zeros += n else zeros = 0
+                if (!muted && zeros > SR * 4) { muted = true; status("Mikrofondan ses gelmiyor: başka bir uygulama (arama, toplantı) kullanıyor olabilir.", true) }
+                else if (muted && zeros == 0) { muted = false; status("Dinleniyor…") }
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastLevel > 80) { lastLevel = now; val lv = sqrt(e / n).toFloat(); post { listener?.onLevel(lv) } }
-
-                val nemo = active?.nemo == true
-                val v = vad
-                if (v == null || !modelReady) { early.add(x); continue }
-                if (early.isNotEmpty()) { // bekletilen sesi önce işle
-                    val all = early.flatMap { it.asIterable() }.toFloatArray(); early.clear()
-                    pending = all
-                }
-                pending = if (pending.isEmpty()) x else pending + x
-                var off = 0
-                while (pending.size - off >= 512) {
-                    val w = pending.copyOfRange(off, off + 512); off += 512
-                    v.acceptWaveform(w)
-                    if (v.isSpeechDetected()) {
-                        if (nemo) {
-                            // Nemotron: konuşma başlayınca önceki ~0,4 sn'yi ve sonra her parçayı hemen modele ver
-                            if (!inSpeech) { inSpeech = true; for (p in pre) finals.offer(Job(p, sess)); pre.clear(); preLen = 0 }
-                            finals.offer(Job(w, sess))
-                        } else synchronized(curLock) {
-                            if (!inSpeech) { inSpeech = true; cur.clear(); curLen = 0; for (p in pre) { cur.add(p); curLen += p.size } }
-                            cur.add(w); curLen += w.size
-                        }
-                    } else {
-                        pre.addLast(w); preLen += w.size
-                        while (preLen > SR * 2 / 5) { preLen -= pre.removeFirst().size }
-                    }
-                    while (!v.empty()) {
-                        val seg = v.front(); v.pop()
-                        // Nemotron sesi zaten aldı: yalnızca "cümle bitti" işareti gönder
-                        finals.offer(if (nemo) Job(FloatArray(0), sess, end = true) else Job(seg.samples, sess))
-                        synchronized(curLock) { inSpeech = false; cur.clear(); curLen = 0 }
-                    }
-                }
-                pending = pending.copyOfRange(off, pending.size)
+                early.addLast(x)
+                if (vad != null && modelReady) while (early.isNotEmpty()) gate.push(early.removeFirst())
             }
         } finally {
             try { ar.stop() } catch (_: Throwable) {}
             ar.release()
-            vad?.let { v ->
-                if (pending.isNotEmpty()) v.acceptWaveform(pending)
-                v.flush()
-                val nemoEnd = active?.nemo == true
-                while (!v.empty()) { finals.offer(if (nemoEnd) Job(FloatArray(0), sess, end = true) else Job(v.front().samples, sess)); v.pop() }
-                if (nemoEnd) finals.offer(Job(FloatArray(0), sess, end = true))
-                v.reset()
-            }
-            synchronized(curLock) { cur.clear(); curLen = 0 }
             post { listener?.onLevel(0f) }
+            // model yüklenmeden durdurulduysa o ana kadarki konuşma atılmasın: yüklenince işle
+            while (working && !(vad != null && modelReady)) Thread.sleep(100)
+            if (working) { while (early.isNotEmpty()) gate.push(early.removeFirst()); gate.finish() }
+        }
+    }
+
+    /** Sesi 32 ms'lik pencerelerle Silero'ya verir; konuşmaları model kuyruğuna gönderir. */
+    private class Gate(private val sess: Int, private val nemo: Boolean) {
+        private val v get() = vad!!
+        private var rest = FloatArray(0)
+        private val pre = ArrayDeque<FloatArray>()   // konuşma başlangıcından önceki ses
+        private var preLen = 0
+        private var on = false
+
+        fun push(x: FloatArray) {
+            val a = if (rest.isEmpty()) x else rest + x
+            var off = 0
+            while (a.size - off >= WIN) { window(a.copyOfRange(off, off + WIN)); off += WIN }
+            rest = a.copyOfRange(off, a.size)
+        }
+
+        private fun window(w: FloatArray) {
+            v.acceptWaveform(w)
+            if (v.isSpeechDetected()) {
+                if (nemo) {
+                    // Nemotron: konuşma başlayınca önceki sesi, sonra her parçayı hemen modele ver
+                    if (!on) { on = true; for (p in pre) finals.offer(Job(p, sess)); pre.clear(); preLen = 0 }
+                    finals.offer(Job(w, sess))
+                } else synchronized(curLock) {
+                    if (!on) { on = true; cur.clear(); curLen = 0; for (p in pre) { cur.add(p); curLen += p.size } }
+                    cur.add(w); curLen += w.size
+                }
+            } else {
+                pre.addLast(w); preLen += w.size
+                while (preLen > PRE) preLen -= pre.removeFirst().size
+            }
+            drain()
+        }
+
+        private fun drain() {
+            while (!v.empty()) {
+                val seg = v.front(); v.pop()
+                // Nemotron sesi zaten aldı: yalnızca "cümle bitti" işareti gönder
+                finals.offer(if (nemo) Job(FloatArray(0), sess, end = true) else Job(seg.samples, sess))
+                synchronized(curLock) { on = false; cur.clear(); curLen = 0 }
+            }
+        }
+
+        fun finish() {
+            if (rest.isNotEmpty()) window(rest.copyOf(WIN))
+            v.flush(); drain()
+            if (nemo) finals.offer(Job(FloatArray(0), sess, end = true))
+            v.reset()
+            synchronized(curLock) { cur.clear(); curLen = 0 }
         }
     }
 }

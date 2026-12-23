@@ -168,7 +168,7 @@
   // Konuşmacı ses izlerini (embedding) çevrimiçi kümeler: yeterince benzer → aynı konuşmacı.
   class Speakers {
     constructor(opts = {}) {
-      this.threshold = opts.threshold ?? 0.8;
+      this.threshold = opts.threshold ?? 0.5;
       this.max = opts.max ?? 8;
       this.cents = opts.cents || [];   // [{ id, v:number[], n }]
       this.last = opts.last || 0;
@@ -227,68 +227,77 @@
     toJSON() { return { cents: this.cents, last: this.last }; }
   }
 
-  // Tüm konuşma bittikten sonra toplu yeniden gruplama (ortalama bağlantılı hiyerarşik kümeleme).
-  // items: [{ v:number[] (ses izi), w:number (süre) }]; k verilirse tam k gruba, yoksa eşiğe kadar birleştirir.
-  // Dönen etiketler 1'den başlar ve ilk görünme sırasına göre numaralanır.
+  // Toplu yeniden gruplama (ortalama bağlantılı hiyerarşik kümeleme): en benzer iki grup, benzerlik eşiğin
+  // altına inene kadar birleşir; k verilirse geriye k tane kayda değer grup kaldığı son an kullanılır.
+  // Tek cümlelik ya da çok küçük gruplar ayrı "konuşmacı" sayılmaz, en yakın büyük gruba katılır.
+  // items: [{ v (ses izi), w (süre, sn) }]. Etiketler 1'den başlar, ilk görünme sırasıyla numaralanır.
   function recluster(items, opts = {}) {
-    const T = opts.threshold ?? 0.7, k = opts.k || 0, n = items.length;
-    const cl = items.map((it, i) => ({ idx: [i], v: Speakers.norm(it.v), w: it.w || 1, on: true }));
-    // benzerlik matrisi; birleşmede yalnızca yeni grubun satırı yeniden hesaplanır (n² · boyut yerine n · boyut)
-    const S = new Float32Array(n * n);
-    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) S[i * n + j] = S[j * n + i] = Speakers.cos(cl[i].v, cl[j].v);
-    // Sonuna kadar birleştir; son 8 adımın durumunu ve birleşme benzerliğini kaydet
-    let alive = n;
-    const snaps = {}, mergeSim = {};   // mergeSim[m]: m gruptan m-1'e inerken birleşen ikilinin benzerliği
-    const snap = () => cl.filter((c) => c.on).map((c) => ({ idx: c.idx.slice(), v: c.v.slice(), w: c.w }));
-    if (alive <= 9) snaps[alive] = snap();
-    while (alive > 1) {
-      let bi = -1, bj = -1, bs = -2;
-      for (let i = 0; i < n; i++) if (cl[i].on) for (let j = i + 1; j < n; j++) if (cl[j].on && S[i * n + j] > bs) { bs = S[i * n + j]; bi = i; bj = j; }
-      mergeSim[alive] = bs;
-      const a = cl[bi], c = cl[bj], w = a.w + c.w;
-      a.v = Speakers.norm(a.v.map((x, d) => x * a.w + c.v[d] * c.w)); a.w = w; a.idx = a.idx.concat(c.idx);
-      c.on = false; alive--;
-      for (let j = 0; j < n; j++) if (cl[j].on && j !== bi) S[bi * n + j] = S[j * n + bi] = Speakers.cos(a.v, cl[j].v);
-      if (alive <= 9) snaps[alive] = snap();
+    const T = opts.threshold ?? 0.4, n = items.length;
+    const V = items.map((it) => Speakers.norm(it.v));
+    // 1 sn'den kısa cümlenin ses izi güvenilmez: gruplamaya katma, sonunda en yakın gruba ver
+    let base = V.map((_, i) => i).filter((i) => items[i].w >= 1);
+    if (!base.length) base = V.map((_, i) => i);
+    const cl = base.map((i) => ({ idx: [i], v: V[i], w: items[i].w || 1, on: true })), m = cl.length, k = opts.k || 0;
+    const least = Math.max(3, cl.reduce((t, c) => t + c.w, 0) * 0.015);
+    const big = () => cl.filter((c) => c.on && c.idx.length >= 2 && c.w >= least).map((c) => ({ ...c }));
+    let groups = null, atT = null;
+    const S = new Float32Array(m * m);
+    for (let i = 0; i < m; i++) for (let j = i + 1; j < m; j++) S[i * m + j] = S[j * m + i] = Speakers.cos(cl[i].v, cl[j].v);
+    // her grubun en yakın komşusu saklanır: uzun toplantıda her adımda bütün çiftleri taramamak için
+    const near = new Int32Array(m);
+    const scan = (i) => { let b = -1; for (let j = 0; j < m; j++) if (j !== i && cl[j].on && (b < 0 || S[i * m + j] > S[i * m + b])) b = j; near[i] = b; };
+    for (let i = 0; i < m; i++) scan(i);
+    for (let alive = m; alive > 1; alive--) {
+      let bi = -1;
+      for (let i = 0; i < m; i++) if (cl[i].on && (bi < 0 || S[i * m + near[i]] > S[bi * m + near[bi]])) bi = i;
+      const bj = near[bi], a = cl[bi], c = cl[bj];
+      if (S[bi * m + bj] < T && !atT) { atT = big(); if (!k) break; }
+      c.on = false;
+      // ortalama bağlantı: grupların tüm çiftlerinin ortalama benzerliği
+      for (let j = 0; j < m; j++) if (cl[j].on && j !== bi) S[bi * m + j] = S[j * m + bi] = (S[bi * m + j] * a.idx.length + S[bj * m + j] * c.idx.length) / (a.idx.length + c.idx.length);
+      a.v = Speakers.norm(a.v.map((x, d) => x * a.w + c.v[d] * c.w)); a.w += c.w; a.idx = a.idx.concat(c.idx);
+      scan(bi);
+      for (let j = 0; j < m; j++) if (cl[j].on && j !== bi && (near[j] === bi || near[j] === bj)) scan(j); else if (cl[j].on && j !== bi && S[j * m + bi] > S[j * m + near[j]]) near[j] = bi;
+      if (k) { const g = big(); if (g.length === k) groups = g; }
     }
-    // Kaç konuşmacı? Verilmişse o; yoksa birleşme benzerliğinin en sert düştüğü yer.
-    // Bir sonraki birleşme hâlâ eşiğin üstündeyse (aynı kişi) daha az gruba in.
-    let K = k ? Math.min(k, n) : 1;
-    if (!k) {
-      let bestGap = 0;
-      for (let m = 2; m <= Math.min(8, n); m++) {
-        const refuse = mergeSim[m];                 // m → m-1 birleşmesi (yapmadığımız)
-        const did = mergeSim[m + 1] ?? 1;           // m+1 → m birleşmesi (yaptığımız)
-        if (refuse >= T) continue;                  // bu iki grup yeterince benzer: ayrı kişi sayma
-        const gap = did - refuse;
-        if (gap > bestGap) { bestGap = gap; K = m; }
-      }
-    }
-    let groups = snaps[K] || snap();
-    // çok küçük grupları (tek cümle ya da toplam sürenin %1,5'inden az) en yakın büyük gruba kat:
-    // gürültülü tek tük cümleler ayrı "konuşmacı" olmasın
-    if (!k) {
-      const total = groups.reduce((t, g) => t + g.w, 0);
-      const big = groups.filter((g) => g.idx.length >= 2 && g.w >= Math.max(3, total * 0.015));
-      if (!big.length && groups.length > 1) {
-        // hiçbir grup yeterince büyük değil (az ve gürültülü cümle): şimdilik tek kişi say
-        const all = groups[0]; for (const g of groups.slice(1)) all.idx = all.idx.concat(g.idx);
-        groups = [all];
-      } else if (big.length) {
-        for (const g of groups.filter((g) => !big.includes(g))) {
-          let best = big[0], bs = -2;
-          for (const h of big) { const sc = Speakers.cos(g.v, h.v); if (sc > bs) { bs = sc; best = h; } }
-          best.idx = best.idx.concat(g.idx);
-        }
-        groups = big;
-      }
-    }
-    const lab = new Array(n).fill(0);
-    groups.forEach((g, gi) => g.idx.forEach((i) => (lab[i] = gi)));
+    groups = groups || atT || big();
+    if (!groups.length) groups = [cl.reduce((a, c) => (c.w > a.w ? c : a))];
+    const lab = V.map((v, i) => {
+      const own = groups.findIndex((g) => g.idx.includes(i));
+      return own >= 0 ? own : groups.reduce((b, g, gi) => (Speakers.cos(v, g.v) > Speakers.cos(v, groups[b].v) ? gi : b), 0);
+    });
     const order = new Map();
     const labels = lab.map((l) => { if (!order.has(l)) order.set(l, order.size + 1); return order.get(l); });
     return { labels, centroids: [...order.keys()].map((l) => groups[l].v) };
   }
+
+  // Bir konuşma parçasını kişi değişimlerinden böl. Art arda 1,5 sn'lik pencerelerin ses izi benzemiyorsa
+  // kişi değişmiştir; kesim, o civardaki en sessiz ana kaydırılır. embed(ses) → ses izi (async).
+  // Dönen: [{ from, to (sn), emb }]
+  async function turns(x, embed) {
+    const W = 1.5 * SR, H = 0.75 * SR, T = 0.4, R = 0.4 * SR, Q = 480, n = x.length, cuts = [0];
+    if (n >= 2 * W) {
+      const E = new Map(), e = async (o) => { if (!E.has(o)) E.set(o, Speakers.norm(await embed(x.subarray(o, o + W)))); return E.get(o); };
+      const at = [], sim = [];
+      for (let i = W; i <= n - W; i += H) { at.push(i); sim.push(Speakers.cos(await e(i - W), await e(i))); }
+      sim.forEach((s, i) => {
+        if (s >= T || s > (sim[i - 1] ?? 2) || s >= (sim[i + 1] ?? 2)) return;
+        let best = at[i], low = Infinity;
+        for (let o = at[i] - R; o + Q <= at[i] + R; o += Q) { let p = 0; for (let j = o; j < o + Q; j++) p += x[j] * x[j]; if (p < low) { low = p; best = o + Q / 2; } }
+        cuts.push(best);
+      });
+    }
+    cuts.push(n);
+    const out = [];
+    for (let i = 0; i + 1 < cuts.length; i++) {
+      let a = x.subarray(cuts[i], cuts[i + 1]);
+      if (a.length > 6 * SR) { const o = (a.length - 6 * SR) >> 1; a = a.subarray(o, o + 6 * SR); }   // ses izi için 6 sn yeter
+      out.push({ from: cuts[i] / SR, to: cuts[i + 1] / SR, emb: a.length >= SR * 0.4 ? await embed(a) : null });
+    }
+    return out;
+  }
+  // Sözcükleri ({ t, at }) bölümlere dağıt. Model sözcüğü ~0,1 sn geç işaretler.
+  const splitWords = (words, parts) => parts.map((p, i) => words.filter((w) => (i === 0 || w.at - 0.1 >= p.from) && (i === parts.length - 1 || w.at - 0.1 < p.to)).map((w) => w.t).join(' '));
 
   // Whisper'ın sessizlik/gürültüde uydurduğu bilinen kalıplar
   const HALLU = [
@@ -306,7 +315,7 @@
     return t;
   }
 
-  const api = { SR, Segmenter, Vad, Resampler, Speakers, recluster, cleanText };
+  const api = { SR, Segmenter, Vad, Resampler, Speakers, recluster, turns, splitWords, cleanText };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.TK = api;
 })(typeof self !== 'undefined' ? self : this);

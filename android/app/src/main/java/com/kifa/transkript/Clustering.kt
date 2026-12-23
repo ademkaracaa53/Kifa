@@ -29,7 +29,7 @@ class Centroid(val id: Int, var v: FloatArray, var n: Int)
  *  • eşiğin biraz altı (belirsiz bölge) → en yakın konuşmacı, ortalamayı bozmadan
  *  • yeni konuşmacıyı yalnızca ≥ 2 sn ve açıkça farklı bir bölüm açabilir
  */
-class Speakers(var threshold: Float = 0.68f, var max: Int = 8) {
+class Speakers(var threshold: Float = 0.5f, var max: Int = 8) {
     val cents = mutableListOf<Centroid>()
     var last = 0
 
@@ -86,64 +86,94 @@ class Item(val v: FloatArray, val w: Float)
 class ReclusterResult(val labels: IntArray, val centroids: List<FloatArray>)
 
 /**
- * Tüm konuşma üzerinde toplu yeniden gruplama (ortalama bağlantılı hiyerarşik kümeleme).
- * k > 0 ise tam k gruba; değilse birleşme benzerliğinin en sert düştüğü yerden kişi sayısı seçilir.
- * Tek cümlelik ya da toplam sürenin %1,5'inden küçük gruplar en yakın büyük gruba katılır.
+ * Toplu yeniden gruplama (ortalama bağlantılı hiyerarşik kümeleme): en benzer iki grup, benzerlik eşiğin altına
+ * inene kadar birleşir; k > 0 ise geriye k tane kayda değer grup kaldığı son an kullanılır.
+ * Tek cümlelik ya da çok küçük gruplar ayrı "konuşmacı" sayılmaz, en yakın büyük gruba katılır.
  */
 fun recluster(items: List<Item>, threshold: Float, k: Int): ReclusterResult {
-    val n = items.size
-    class Cl(var idx: MutableList<Int>, var v: FloatArray, var w: Float, var on: Boolean = true)
-    val cl = items.mapIndexed { i, it -> Cl(mutableListOf(i), norm(it.v), max(it.w, 0.1f)) }
-    val S = Array(n) { FloatArray(n) }
-    for (i in 0 until n) for (j in i + 1 until n) { val s = cos(cl[i].v, cl[j].v); S[i][j] = s; S[j][i] = s }
-
-    fun snap() = cl.filter { it.on }.map { Cl(it.idx.toMutableList(), it.v.copyOf(), it.w) }
-    val snaps = HashMap<Int, List<Cl>>()
-    val mergeSim = HashMap<Int, Float>()
-    var alive = n
-    if (alive <= 9) snaps[alive] = snap()
-    while (alive > 1) {
-        var bi = -1; var bj = -1; var bs = -2f
-        for (i in 0 until n) if (cl[i].on) for (j in i + 1 until n) if (cl[j].on && S[i][j] > bs) { bs = S[i][j]; bi = i; bj = j }
-        mergeSim[alive] = bs
-        val a = cl[bi]; val c = cl[bj]
-        a.v = norm(FloatArray(a.v.size) { a.v[it] * a.w + c.v[it] * c.w })
-        a.w += c.w; a.idx.addAll(c.idx)
-        c.on = false; alive--
-        for (j in 0 until n) if (cl[j].on && j != bi) { val s = cos(a.v, cl[j].v); S[bi][j] = s; S[j][bi] = s }
-        if (alive <= 9) snaps[alive] = snap()
+    class Cl(var idx: List<Int>, var v: FloatArray, var w: Float, var on: Boolean = true)
+    val vs = items.map { norm(it.v) }
+    // 1 sn'den kısa cümlenin ses izi güvenilmez: gruplamaya katma, sonunda en yakın gruba ver
+    val base = items.indices.filter { items[it].w >= 1f }.ifEmpty { items.indices.toList() }
+    val cl = base.map { Cl(listOf(it), vs[it], max(items[it].w, 0.1f)) }
+    val m = cl.size
+    val s = Array(m) { FloatArray(m) }
+    for (i in 0 until m) for (j in i + 1 until m) { val x = cos(cl[i].v, cl[j].v); s[i][j] = x; s[j][i] = x }
+    val least = max(3f, cl.sumOf { it.w.toDouble() }.toFloat() * 0.015f)
+    fun big() = cl.filter { it.on && it.idx.size >= 2 && it.w >= least }.map { Cl(it.idx, it.v, it.w) }
+    var groups: List<Cl>? = null
+    var atT: List<Cl>? = null
+    // her grubun en yakın komşusu saklanır: uzun toplantıda her adımda bütün çiftleri taramamak için
+    val near = IntArray(m)
+    fun scan(i: Int) { var b = -1; for (j in 0 until m) if (j != i && cl[j].on && (b < 0 || s[i][j] > s[i][b])) b = j; near[i] = b }
+    if (m > 1) for (i in 0 until m) scan(i)
+    for (alive in m downTo 2) {
+        var bi = -1
+        for (i in 0 until m) if (cl[i].on && (bi < 0 || s[i][near[i]] > s[bi][near[bi]])) bi = i
+        val bj = near[bi]; val a = cl[bi]; val c = cl[bj]
+        if (s[bi][bj] < threshold && atT == null) { atT = big(); if (k <= 0) break }
+        c.on = false
+        val na = a.idx.size; val nc = c.idx.size
+        // ortalama bağlantı: grupların tüm çiftlerinin ortalama benzerliği
+        for (j in 0 until m) if (cl[j].on && j != bi) { val x = (s[bi][j] * na + s[bj][j] * nc) / (na + nc); s[bi][j] = x; s[j][bi] = x }
+        val av = a.v
+        a.v = norm(FloatArray(av.size) { av[it] * a.w + c.v[it] * c.w }); a.w += c.w; a.idx = a.idx + c.idx
+        scan(bi)
+        for (j in 0 until m) if (cl[j].on && j != bi) { if (near[j] == bi || near[j] == bj) scan(j) else if (s[j][bi] > s[j][near[j]]) near[j] = bi }
+        if (k > 0) big().let { if (it.size == k) groups = it }
     }
-    var K = if (k > 0) min(k, n) else 1
-    if (k <= 0) {
-        var bestGap = 0f
-        for (m in 2..min(8, n)) {
-            val refuse = mergeSim[m] ?: continue
-            val did = mergeSim[m + 1] ?: 1f
-            if (refuse >= threshold) continue
-            val gap = did - refuse
-            if (gap > bestGap) { bestGap = gap; K = m }
-        }
-    }
-    var groups: List<Cl> = snaps[K] ?: snap()
-    if (k <= 0) {
-        val total = groups.sumOf { it.w.toDouble() }.toFloat()
-        val big = groups.filter { it.idx.size >= 2 && it.w >= max(3f, total * 0.015f) }
-        if (big.isEmpty() && groups.size > 1) {
-            val all = groups[0]; for (g in groups.drop(1)) all.idx.addAll(g.idx)
-            groups = listOf(all)
-        } else if (big.isNotEmpty()) {
-            for (g in groups.filter { it !in big }) {
-                val best = big.maxByOrNull { cos(g.v, it.v) }!!
-                best.idx.addAll(g.idx)
-            }
-            groups = big
-        }
-    }
-    val lab = IntArray(n)
-    groups.forEachIndexed { gi, g -> g.idx.forEach { lab[it] = gi } }
+    val g = (groups ?: atT ?: big()).ifEmpty { listOf(cl.maxByOrNull { it.w }!!) }
     val order = LinkedHashMap<Int, Int>()
-    val labels = IntArray(n) { i -> order.getOrPut(lab[i]) { order.size + 1 } }
-    return ReclusterResult(labels, order.keys.map { groups[it].v })
+    val labels = IntArray(items.size) { i ->
+        val own = g.indexOfFirst { i in it.idx }
+        order.getOrPut(if (own >= 0) own else g.indices.maxByOrNull { cos(vs[i], g[it].v) }!!) { order.size + 1 }
+    }
+    return ReclusterResult(labels, order.keys.map { g[it].v })
+}
+
+/** Bir parçanın tek kişiye ait bölümü (sn) ve ses izi. */
+class Turn(val from: Float, val to: Float, val emb: FloatArray?)
+class Word(var t: String, val at: Float)
+
+/**
+ * Konuşma parçasını kişi değişimlerinden böl. Art arda 1,5 sn'lik pencerelerin ses izi benzemiyorsa
+ * kişi değişmiştir; kesim, o civardaki en sessiz ana kaydırılır.
+ */
+fun turns(x: FloatArray, embed: (FloatArray) -> FloatArray?): List<Turn> {
+    val sr = 16000; val w = sr * 3 / 2; val q = 480; val r = sr * 2 / 5; val n = x.size
+    val cuts = mutableListOf(0)
+    if (n >= 2 * w) {
+        val seen = HashMap<Int, FloatArray?>()
+        fun e(o: Int) = seen.getOrPut(o) { embed(x.copyOfRange(o, o + w))?.let { norm(it) } }
+        val at = (w..n - w step w / 2).toList()
+        val sim = at.map { i -> val a = e(i - w); val b = e(i); if (a == null || b == null) 1f else cos(a, b) }
+        for (i in at.indices) {
+            if (sim[i] >= 0.4f || sim[i] > (sim.getOrNull(i - 1) ?: 2f) || sim[i] >= (sim.getOrNull(i + 1) ?: 2f)) continue
+            var best = at[i]; var low = Float.MAX_VALUE
+            for (o in at[i] - r..at[i] + r - q step q) {
+                var p = 0f
+                for (j in o until o + q) p += x[j] * x[j]
+                if (p < low) { low = p; best = o + q / 2 }
+            }
+            cuts.add(best)
+        }
+    }
+    cuts.add(n)
+    return cuts.zipWithNext { a, b -> Turn(a / sr.toFloat(), b / sr.toFloat(), if (b - a >= sr * 2 / 5) embed(x.copyOfRange(a, b)) else null) }
+}
+
+/** Model parçacıklarını sözcüklere birleştir (boşlukla başlayan parçacık yeni sözcüktür). */
+fun words(tokens: Array<String>, times: FloatArray): List<Word> {
+    val out = mutableListOf<Word>()
+    tokens.forEachIndexed { i, t ->
+        if (out.isEmpty() || t.startsWith(" ") || t.startsWith("▁")) out += Word(t.trim(' ', '▁'), times.getOrElse(i) { 0f }) else out.last().t += t
+    }
+    return out
+}
+
+/** Sözcükleri bölümlere dağıt. Model sözcüğü ~0,1 sn geç işaretler. */
+fun splitWords(words: List<Word>, parts: List<Turn>): List<String> = parts.mapIndexed { i, p ->
+    words.filter { (i == 0 || it.at - 0.1f >= p.from) && (i == parts.size - 1 || it.at - 0.1f < p.to) }.joinToString(" ") { it.t }
 }
 
 // Whisper'ın sessizlik/gürültüde uydurduğu bilinen kalıplar

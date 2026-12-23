@@ -1,16 +1,13 @@
 // Transkript — modeller bu Web Worker'da, doğrudan tarayıcıda çalışır; ses hiçbir sunucuya gitmez.
 //  • Whisper (konuşma → noktalamalı metin)
-//  • WavLM-SV (konuşmacı ses izi; "Konuşmacı 1 / 2" ayrımı için)
 // Modeller ilk kullanımda Hugging Face'ten indirilir, sonra tarayıcı önbelleğinden açılır.
 import {
-  pipeline, env, AutoProcessor, AutoModelForXVector, LogitsProcessor,
+  pipeline, env, LogitsProcessor,
 } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2';
 
 env.allowLocalModels = false;
 
-const SPK_MODEL = 'Xenova/wavlm-base-plus-sv';
 let asr = null, asrKey = '', device = 'wasm';
-let spkProc = null, spkModel = null;
 let downloads = {};
 let lastPost = 0;
 
@@ -61,16 +58,6 @@ async function loadAsr(model, want) {
   asrKey = key;
 }
 
-async function loadSpk() {
-  if (spkModel) return;
-  spkProc = await AutoProcessor.from_pretrained(SPK_MODEL, { progress_callback: progress });
-  try {
-    spkModel = await AutoModelForXVector.from_pretrained(SPK_MODEL, { dtype: 'q8', progress_callback: progress });
-  } catch {
-    spkModel = await AutoModelForXVector.from_pretrained(SPK_MODEL, { dtype: 'fp32', progress_callback: progress });
-  }
-}
-
 // İlk çözümleme adımında yalnızca <|tr|> ve <|en|> puanlarını okur
 class LangScores extends LogitsProcessor {
   constructor(ids) { super(); this.ids = ids; this.scores = null; }
@@ -89,16 +76,6 @@ async function detectTrEn(audio) {
   return lp.scores && lp.scores[1] - lp.scores[0] > 1.5 ? 'en' : 'tr';
 }
 
-async function embed(audio) {
-  // ses izi için 4 sn yeterli (süre arttıkça model yavaşlar); uzun bölümde ortadaki kısmı al
-  const max = 16000 * 4;
-  let a = audio;
-  if (a.length > max) { const s = Math.floor((a.length - max) / 2); a = a.subarray(s, s + max); }
-  const inputs = await spkProc(a);
-  const out = await spkModel(inputs);
-  return Array.from(out.embeddings.data);
-}
-
 // Otomatik dil: her cümlede ayrı algılama kodlayıcıyı iki kez çalıştırır (yavaş).
 // İlk cümlede ve sonra her 4 cümlede bir algıla, arada son dili kullan.
 let lastLang = 'tr', sinceDetect = 99;
@@ -112,12 +89,7 @@ async function pickLang(lang, audio, interim) {
 async function transcribe(m) {
   const language = await pickLang(m.lang, m.audio, m.interim);
   const out = await asr(m.audio, { language, task: 'transcribe', return_timestamps: false, no_repeat_ngram_size: 6 });
-  let emb = null;
-  if (m.diar && !m.interim && m.audio.length >= 16000 * 0.8) {
-    if (!spkModel) await loadSpk();
-    emb = await embed(m.audio);
-  }
-  return { text: out.text || '', language, emb };
+  return { text: out.text || '', language };
 }
 
 self.onmessage = async ({ data: m }) => {
@@ -125,15 +97,8 @@ self.onmessage = async ({ data: m }) => {
     if (m.type === 'load') {
       downloads = {};
       self.postMessage({ type: 'status', text: 'Modeller yükleniyor…' });
-      // bulut motorunda Whisper sunucuda çalışır; burada yalnızca konuşmacı ses izi modeli gerekir
-      if (m.asr !== false) await loadAsr(m.model, m.device);
-      if (m.diar) await loadSpk();
+      await loadAsr(m.model, m.device);
       self.postMessage({ type: 'ready', device, threads });
-    } else if (m.type === 'embed') {
-      // yalnızca konuşmacı ses izi (bulut motoru)
-      if (!spkModel) await loadSpk();
-      const emb = m.audio.length >= 16000 * 0.8 ? await embed(m.audio) : null;
-      self.postMessage({ type: 'emb', id: m.id, emb });
     } else if (m.type === 'utt') {
       let r;
       try {
@@ -146,7 +111,6 @@ self.onmessage = async ({ data: m }) => {
     }
   } catch (e) {
     if (e instanceof GpuFail) { self.postMessage({ type: 'gpufail', message: e.message }); return; }
-    if (m.type === 'embed') { self.postMessage({ type: 'emb', id: m.id, emb: null }); return; }
     self.postMessage({ type: 'error', id: m.id, interim: !!m.interim, message: String((e && e.message) || e) });
   }
 };

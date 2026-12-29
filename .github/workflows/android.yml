@@ -12,6 +12,7 @@ permissions:
 
 env:
   SHERPA_VERSION: "2.0.1"
+  TINYASR_COMMIT: c2e03f26442ab2e4b9e14c3919a85eede2f86d84
 
 jobs:
   build:
@@ -46,9 +47,29 @@ jobs:
           ls $dst
           # 3) APK içine gömülen küçük modeller
           mkdir -p android/app/src/main/assets
-          curl -fsSL -o android/app/src/main/assets/silero_vad.onnx "$base/asr-models/silero_vad.onnx"
           curl -fsSL -o android/app/src/main/assets/speaker.onnx "$base/speaker-recongition-models/wespeaker_en_voxceleb_CAM++_LM.onnx"
           ls -l android/app/src/main/assets android/app/src/main/jniLibs/*
+
+      - name: TinyASR (Türkçe tanıma) kütüphanesini derle, modelini ve konuşma algılayıcıyı (Silero) APK'ya koy
+        run: |
+          set -e
+          src=/tmp/tinyasr
+          git clone -q --filter=blob:none --no-checkout https://github.com/dkaraush/tinyasr $src
+          git -C $src sparse-checkout set --no-cone /Cargo.toml /src /include /models/tr-az.tzf.gz /models/silero_vad.onnx.gz
+          git -C $src checkout -q "$TINYASR_COMMIT"
+          a=android/app/src/main/assets
+          gunzip -c $src/models/tr-az.tzf.gz > $a/tiny-tr.tzf
+          gunzip -c $src/models/silero_vad.onnx.gz > $a/silero_vad.onnx
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android,armv7-linux-androideabi
+          ndk=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          for t in "arm64-v8a aarch64-linux-android aarch64-linux-android26" "armeabi-v7a armv7-linux-androideabi armv7a-linux-androideabi26"; do
+            set -- $t
+            cargo +stable rustc --release --features c-api --crate-type staticlib --target $2 --manifest-path $src/Cargo.toml -- -C target-feature=+neon
+            $ndk/$3-clang -shared -O2 -Wl,--no-undefined -Wl,-z,max-page-size=16384 -I$src/include android/tinyasr/tiny_jni.c \
+              $src/target/$2/release/libtinyasr.a -lm -ldl -o android/app/src/main/jniLibs/$1/libtinyjni.so
+            $ndk/llvm-strip android/app/src/main/jniLibs/$1/libtinyjni.so
+          done
+          ls -l $a android/app/src/main/jniLibs/*/libtinyjni.so
 
       - name: Telefona indirilecek Whisper model adreslerini kontrol et
         run: |
@@ -80,6 +101,17 @@ jobs:
         run: |
           cp android/app/build/outputs/apk/release/app-release.apk Transkript.apk
           ls -lh Transkript.apk
+          # modeller sıkıştırılmadan durmalı (doğrudan okunur), köprü kütüphanesi iki mimaride de olmalı
+          unzip -v Transkript.apk > /tmp/icerik.txt
+          for x in assets/tiny-tr.tzf assets/silero_vad.onnx assets/speaker.onnx; do grep -E "Stored .* $x$" /tmp/icerik.txt; done
+          for a in arm64-v8a armeabi-v7a; do
+            grep "lib/$a/libtinyjni.so" /tmp/icerik.txt
+            unzip -qo Transkript.apk "lib/$a/libtinyjni.so" -d /tmp/apk
+            readelf -Wd /tmp/apk/lib/$a/libtinyjni.so | grep NEEDED
+            test "$(readelf -Ws --dyn-syms /tmp/apk/lib/$a/libtinyjni.so | grep -c 'Java_com_kifa_transkript_Tiny_\(load\|free\|decode\)$')" = 3
+          done
+          sha256sum Transkript.apk
+          "$(ls -d $ANDROID_HOME/build-tools/* | tail -1)/apksigner" verify --print-certs Transkript.apk | grep SHA-256
 
       - uses: actions/upload-artifact@v4
         with:

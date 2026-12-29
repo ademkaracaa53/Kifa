@@ -8,11 +8,13 @@ Toplantı, konferans ve sunumlarda konuşmayı telefonda, internetsiz, noktalama
 3. Uygulamada **Ayarlar → Modeli indir** (Wi-Fi önerilir). Model bir kez indirilir; sonra internet gerekmez.
 
 ## Motorlar
+- **Türkçe · TinyASR (varsayılan):** internetsiz, modeli APK'nın içinde (~37 MB). Yalnızca Türkçe; İngilizcede ve İngilizceden çeviride uygulama kendiliğinden NVIDIA Nemotron'u kullanır.
 - **Bu cihazda (Whisper):** internetsiz; ses telefondan çıkmaz.
 - **Bulut · Cloudflare:** kendi Cloudflare hesabınızdaki Worker ile Whisper large-v3-turbo — çok daha doğru ve hızlı. Kurulum: `cloudflare/README.md`.
 
 ## Nasıl çalışır
 - **sherpa-onnx** (k2-fsa, Apache-2.0) — Android çalıştırma katmanı, `v2.0.1` AAR'ı derlemede indirilir.
+- **TinyASR** (Telegram / dkaraush, Apache-2.0) — derlemede sabit bir sürümden derlenir; köprüsü `tinyasr/tiny_jni.c`.
 - **Silero VAD** — konuşmayı duraklamalardan cümlelere ayırır (APK içinde).
 - **Whisper** (tiny / base / small / turbo, int8) — noktalamalı metin. İlk kullanımda Hugging Face'ten (`csukuangfj/sherpa-onnx-whisper-*`) indirilir.
 - **WeSpeaker CAM++** — konuşmacı ses izi (APK içinde). Konuşmacılar web sürümündeki yöntemle ayrılır: cümle içinde kişi değişince bölme, canlı karar + her 8 cümlede ve durdurunca tüm konuşmaya bakarak yeniden düzenleme.

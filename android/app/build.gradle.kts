@@ -39,8 +39,8 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { viewBinding = false }
-    // modeller sıkıştırılmasın (assets içindeki .onnx doğrudan okunur)
-    androidResources { noCompress += listOf("onnx") }
+    // modeller sıkıştırılmasın (assets içinden doğrudan okunur)
+    androidResources { noCompress += listOf("onnx", "tzf") }
 }
 
 dependencies {

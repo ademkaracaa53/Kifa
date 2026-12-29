@@ -62,6 +62,7 @@ class MainActivity : AppCompatActivity(), Controller.Ui {
     private var sheet: BottomSheetDialog? = null
     private fun <T : View> sv(id: Int): T = sheetView.findViewById(id)
     private val engines = listOf(
+        "tiny" to "Türkçe · TinyASR (cihazda, internetsiz, önerilen)",
         "nemo" to "Anlık · NVIDIA Nemotron (cihazda, internetsiz)",
         "local" to "Bu cihazda · Whisper (internetsiz)",
         "cloud" to "Bulut · Cloudflare (en doğru)",
@@ -120,7 +121,7 @@ class MainActivity : AppCompatActivity(), Controller.Ui {
             if (c.trOn) ensureTranslator(null)
         }
 
-        setupDropdown(sv(R.id.spEngine), engines.map { it.second }, engines.indexOfFirst { it.first == (if (c.cloud) "cloud" else if (c.nemo) "nemo" else "local") }) {
+        setupDropdown(sv(R.id.spEngine), engines.map { it.second }, engines.indexOfFirst { it.first == c.chosen }) {
             c.prefs.edit().putString("engine", engines[it].first).apply(); applyEngineUi()
         }
         bindPref(sv(R.id.cloudUrl), "cloudUrl")
@@ -132,7 +133,7 @@ class MainActivity : AppCompatActivity(), Controller.Ui {
             et.setSelection(et.text.length)
         }
         setupDropdown(sv(R.id.spLang), langs.map { it.second }, langs.indexOfFirst { it.first == c.lang }) {
-            c.prefs.edit().putString("lang", langs[it].first).apply()
+            c.prefs.edit().putString("lang", langs[it].first).apply(); applyEngineUi()
         }
         setupDropdown(sv(R.id.spModel), Models.list.map { it.label }, Models.list.indexOfFirst { it.key == c.model }) {
             c.prefs.edit().putString("model", Models.list[it].key).apply(); applyEngineUi()
@@ -215,10 +216,13 @@ class MainActivity : AppCompatActivity(), Controller.Ui {
     private fun applyEngineUi() {
         val cloud = c.cloud
         sv<View>(R.id.cloudBox).visibility = if (cloud) View.VISIBLE else View.GONE
-        sv<View>(R.id.localBox).visibility = if (cloud || c.nemo) View.GONE else View.VISIBLE
+        sv<View>(R.id.localBox).visibility = if (cloud || c.nemo || c.tiny) View.GONE else View.VISIBLE
         updateEngineLabel()
         if (cloud) {
             modelInfo.text = "Bulut motorunda ses parçaları sizin Cloudflare sunucunuza gider; Whisper large-v3-turbo ile çevrilir. Konuşma algılama ve konuşmacı ayrımı telefonda yapılır."
+            modelProgress.visibility = View.GONE; btnDownload.visibility = View.GONE
+        } else if (c.tiny) {
+            modelInfo.text = "✓ Hazır: Türkçe modeli uygulamanın içinde. Ses telefondan çıkmaz. İngilizcede ve İngilizceden çeviride NVIDIA Nemotron kullanılır."
             modelProgress.visibility = View.GONE; btnDownload.visibility = View.GONE
         } else showModel()
     }
@@ -282,8 +286,8 @@ class MainActivity : AppCompatActivity(), Controller.Ui {
 
     /** Banttaki küçük etiket: hangi motor seçili, model hazır mı */
     private fun updateEngineLabel() {
-        val name = when { c.cloud -> "Bulut · Cloudflare"; c.nemo -> "Anlık · NVIDIA Nemotron"; else -> "Cihazda · Whisper" }
-        val ready = c.cloud || Models.isReady(this, c.modelKey)
+        val name = when { c.cloud -> "Bulut · Cloudflare"; c.tiny -> "Türkçe · TinyASR"; c.nemo -> "Anlık · NVIDIA Nemotron"; else -> "Cihazda · Whisper" }
+        val ready = c.ready(this)
         val tr = if (c.trOn) "  · " + (if (c.trDir == "tr-en") "TR→EN" else "EN→TR") else ""
         findViewById<TextView>(R.id.engineLabel).text = name + (if (ready) "  ✓" else "  · model indirilmedi") + tr + "  ▾"
     }
@@ -301,7 +305,7 @@ class MainActivity : AppCompatActivity(), Controller.Ui {
 
     // ---------- model ----------
     private fun showModel() {
-        if (downloading || c.cloud) return
+        if (downloading) return
         val ready = Models.isReady(this, c.modelKey)
         modelProgress.visibility = View.GONE
         btnDownload.visibility = if (ready) View.GONE else View.VISIBLE
@@ -343,7 +347,7 @@ class MainActivity : AppCompatActivity(), Controller.Ui {
             toast("Bulut motoru için ayarlardan sunucu adresini ve erişim kodunu girin")
             return
         }
-        if (!c.cloud && !Models.isReady(this, c.modelKey)) {
+        if (!c.ready(this)) {
             confirm("Seçili model henüz indirilmedi. Şimdi indirilsin mi? (Wi-Fi önerilir)") { downloadModel(true) }
             return
         }

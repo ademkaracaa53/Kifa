@@ -64,7 +64,7 @@ jobs:
           ndk=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
           for t in "arm64-v8a aarch64-linux-android aarch64-linux-android26" "armeabi-v7a armv7-linux-androideabi armv7a-linux-androideabi26"; do
             set -- $t
-            cargo +stable rustc --release --features c-api --crate-type staticlib --target $2 --manifest-path $src/Cargo.toml
+            cargo +stable rustc --release --features c-api --crate-type staticlib --target $2 --manifest-path $src/Cargo.toml -- -C target-feature=+neon
             $ndk/$3-clang -shared -O2 -Wl,-z,max-page-size=16384 -I$src/include android/tinyasr/tiny_jni.c \
               $src/target/$2/release/libtinyasr.a -lm -ldl -o android/app/src/main/jniLibs/$1/libtinyjni.so
             $ndk/llvm-strip android/app/src/main/jniLibs/$1/libtinyjni.so

@@ -45,8 +45,8 @@
       const rms = Math.sqrt(e / f.length);
       this.level = rms;
       const thr = Math.max(this.absMin, this.noise * this.ratio);
-      // Silero: 0,5'te başlar, 0,35'in altına inince biter (kelime sonları kesilmesin)
-      const speech = prob == null ? rms > thr : prob > (this.cur ? 0.35 : 0.5);
+      // Silero: 0,3'te başlar (0,5 uzaktaki konuşmayı sessizlik sayabiliyor), 0,15'in altına inince biter (kelime sonları kesilmesin)
+      const speech = prob == null ? rms > thr : prob > (this.cur ? 0.15 : 0.3);
       // gürültü tabanı: sessizken hızlı, konuşurken çok yavaş uyum
       if (!speech) this.noise = this.noise * 0.95 + rms * 0.05;
       else this.noise = Math.min(this.noise * 1.002, rms);
@@ -115,16 +115,17 @@
     // load: { ort, session } veren söz; model yüklenirken gelen ses sırada bekler, null dönerse enerjiye bakılır
     constructor(load, seg) {
       this.load = load; this.seg = seg;
-      this.h = new Float32Array(128); this.c = new Float32Array(128);
+      this.state = new Float32Array(256); this.ctx = new Float32Array(64);   // Silero önceki pencerenin son 64 örneğini de ister
       this.rest = new Float32Array(0); this.chain = Promise.resolve();
     }
     async prob(f) {
       const m = await this.load;
       if (!m) return null;
-      const T = m.ort.Tensor, S = [2, 1, 64];
-      const o = await m.session.run({ x: new T('float32', f, [1, f.length]), h: new T('float32', this.h, S), c: new T('float32', this.c, S) });
-      this.h = o.new_h.data; this.c = o.new_c.data;
-      return o.prob.data[0];
+      const T = m.ort.Tensor, x = new Float32Array(64 + f.length);
+      x.set(this.ctx); x.set(f, 64); this.ctx = f.slice(-64);
+      const o = await m.session.run({ input: new T('float32', x, [1, x.length]), state: new T('float32', this.state, [2, 1, 128]), sr: new T('int64', BigInt64Array.of(BigInt(SR)), []) });
+      this.state = o.stateN.data;
+      return o.output.data[0];
     }
     push(samples) {
       const x = samples.slice();

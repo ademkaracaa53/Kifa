@@ -121,10 +121,12 @@ details.set[open] summary{margin-bottom:12px}
       <div class="grid">
         <label class="f">Metne çeviren motor
           <select id="engine">
-            <option value="nemo">Anlık · NVIDIA Nemotron (bilgisayar, önerilen)</option>
+            <option value="tiny">Türkçe · TinyASR (önerilen)</option>
+            <option value="nemo">Anlık · NVIDIA Nemotron (bilgisayar)</option>
             <option value="local">Whisper (bu cihazda)</option>
             <option value="cloud">Bulut · Cloudflare (hızlı, en doğru)</option>
           </select>
+          <span id="tinyHint" class="hint" hidden>Ses cihazdan çıkmaz, ~35 MB iner. Yalnızca Türkçe: başka dilde ve İngilizceden çeviride kendiliğinden NVIDIA (telefonda Whisper) kullanılır.</span>
           <span id="nemoHint" class="hint" hidden>Konuşurken yazar. İlk kullanımda ~650 MB iner; en az 4 çekirdekli bilgisayar gerekir.</span>
         </label>
         <label class="f">Konuşma dili
@@ -219,7 +221,7 @@ details.set[open] summary{margin-bottom:12px}
       <button class="btn" id="playLast" hidden title="Whisper'a giden son konuşma parçasını dinleyin: ses net mi?">▶ Son parçayı dinle</button>
       <span id="recActions" hidden><button class="btn" id="dlAudio">Ses kaydını indir</button></span>
     </div>
-    <p class="note">NVIDIA motorunda metin konuşurken yazılır; Whisper ve Bulut’ta kısa duraklamalarda cümle cümle gelir. Bulut dışındaki motorlarda ses bu cihazdan çıkmaz. İlk kullanımda modeller bir kez indirilir. Hoparlöre yakın durmak doğruluğu çok artırır.</p>
+    <p class="note">TinyASR ve NVIDIA’da metin konuşurken yazılır; Whisper ve Bulut’ta kısa duraklamalarda cümle cümle gelir. Bulut dışındaki motorlarda ses bu cihazdan çıkmaz. İlk kullanımda modeller bir kez indirilir. Hoparlöre yakın durmak doğruluğu çok artırır.</p>
   </section>
 
   <section class="card" id="paneFile" hidden>
@@ -270,16 +272,16 @@ const hasGPU = 'gpu' in navigator;
 const DEFAULT_MODEL = hasGPU && !isMobile ? 'onnx-community/whisper-small' : 'onnx-community/whisper-base';
 let state = {
   title: '', paras: [], names: {}, spk: null,
-  set: { engine: 'local', lang: 'tr', maxSpk: '0', spkSens: 'norm', model: DEFAULT_MODEL, source: 'mic', trMode: 'off' },
+  set: { engine: 'tiny', lang: 'tr', maxSpk: '0', spkSens: 'norm', model: DEFAULT_MODEL, source: 'mic', trMode: 'off' },
 };
 try { const s = JSON.parse(localStorage.getItem(KEY) || 'null'); if (s) state = { ...state, ...s, set: { ...state.set, ...(s.set || {}) } }; } catch {}
 // Ses izi modeli değişti: eski modelin izleri yenileriyle karşılaştırılamaz
 const SPK_V = 2;
 if (state.spkV !== SPK_V) { state.spk = null; state.paras.forEach((p) => (p.pieces || []).forEach((x) => { x.e = null; })); }
 if (!state.set.chosen) state.set.model = DEFAULT_MODEL;
-// Anlık motor 4 çekirdek ve ~2 GB boş bellek ister: telefonda yok; kullanıcı kendisi motor seçmediyse bilgisayarda varsayılan
-if (isMobile) { document.querySelector('#engine option[value="nemo"]').remove(); if (state.set.engine === 'nemo') state.set.engine = 'local'; }
-else if (!state.set.engineChosen && state.set.engine === 'local' && navigator.hardwareConcurrency >= 4) state.set.engine = 'nemo';
+// Kullanıcı kendisi motor seçmediyse TinyASR. NVIDIA 4 çekirdek ve ~2 GB boş bellek ister: telefonda yok
+if (!state.set.engineChosen) state.set.engine = 'tiny';
+if (isMobile) { document.querySelector('#engine option[value="nemo"]').remove(); if (state.set.engine === 'nemo') state.set.engine = 'tiny'; }
 // Ekran kartı (WebGPU) çok daha hızlı; telefonda yalnızca küçük modellerde, daha önce hata vermediyse
 let gpuOK = false;   // navigator.gpu olsa da bazı telefonlarda ekran kartı bağlantısı alınamıyor
 async function probeGPU() { try { gpuOK = !!(hasGPU && await navigator.gpu.requestAdapter()); } catch { gpuOK = false; } }
@@ -309,13 +311,15 @@ const canTab = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMed
 if (!canTab) { document.querySelectorAll('#source option:not([value="mic"])').forEach((o) => o.remove()); state.set.source = 'mic'; }
 ['source', 'trMode'].forEach((k) => {
   $(k).value = state.set[k];
-  $(k).addEventListener('change', () => { state.set[k] = $(k).value; save(); srcUi(); });
+  $(k).addEventListener('change', () => { state.set[k] = $(k).value; save(); srcUi(); checkModels(); });
 });
 function srcUi() { $('srcHint').hidden = state.set.source === 'mic'; }
 srcUi();
 const trOn = () => state.set.trMode && state.set.trMode !== 'off';
 /** Tanıma dili: çeviri açıkken çeviri yönünün kaynak dili */
 const recLang = () => (trOn() ? state.set.trMode.split('-')[0] : state.set.lang);
+/** Çalışacak motor: TinyASR paketi yalnızca Türkçe; başka dilde NVIDIA, zayıf cihazda Whisper */
+const engine = () => (state.set.engine !== 'tiny' || recLang() === 'tr' ? state.set.engine : !isMobile && navigator.hardwareConcurrency >= 4 ? 'nemo' : 'local');
 ['engine', 'lang', 'maxSpk', 'spkSens', 'model'].forEach((k) => {
   $(k).value = state.set[k];
   $(k).addEventListener('change', () => {
@@ -530,9 +534,10 @@ function setStatus(text, err) {
   const el = fileJob ? $('fStatus') : $('liveStatus');
   el.textContent = text || ''; el.classList.toggle('err', !!err);
 }
-const cloudOn = () => state.set.engine === 'cloud';
-const nemoOn = () => state.set.engine === 'nemo';
-const engineKey = () => (state.set.engine === 'local' ? state.set.model : state.set.engine) + '|' + diarOn();
+const cloudOn = () => engine() === 'cloud';
+const nemoOn = () => engine() === 'nemo';
+const tinyOn = () => engine() === 'tiny';
+const engineKey = () => (engine() === 'local' ? state.set.model : engine()) + '|' + diarOn();
 function ensureWorker() {
   const key = engineKey();
   if (ready && readyKey === key) return ready;
@@ -543,8 +548,11 @@ function ensureWorker() {
     ready = Promise.resolve(); showModel(); return ready;
   }
   if (!nemoOn()) nemoStop();   // ~1,5 GB belleği boşuna tutma
+  const src = tinyOn() ? 'tiny.worker.js' : 'worker.js';
+  if (worker && worker.src !== src && !nemoOn()) { worker.terminate(); worker = null; }
   if (!worker && !nemoOn()) {
-    worker = new Worker('worker.js', { type: 'module' });
+    worker = tinyOn() ? new Worker(src) : new Worker(src, { type: 'module' });
+    worker.src = src;
     worker.onmessage = onWorker;
     worker.onerror = (e) => { failLoad('Model çalıştırılamadı: ' + (e.message || 'internet bağlantısını kontrol edin')); };
   }
@@ -670,7 +678,7 @@ function onWorker({ data: m }) {
   } else if (m.type === 'status') { dl = null; showModel(m.text); }
   else if (m.type === 'ready') {
     modelReady = true; loading = false; dl = null; runInfo = nemoOn() && nemoInfo ? nemoInfo : m; loadTries = 0;
-    if (state.set.engine === 'local' && deviceFor(state.set.model) === 'webgpu' && m.device !== 'webgpu') { state.set.gpuBad = true; save(); }
+    if (engine() === 'local' && deviceFor(state.set.model) === 'webgpu' && m.device !== 'webgpu') { state.set.gpuBad = true; save(); }
     showModel();
     if (fileJob) setStatus('Metne çevriliyor…');
     ensureWorker.res && ensureWorker.res();
@@ -680,6 +688,7 @@ function onWorker({ data: m }) {
     const u = inflight; inflight = null;
     if (u && u.interim) {
       // konuşma sürerken gelen ara metin: cümle bitince kesin metinle değişir
+      interimAt = 2 * performance.now() - interimAt;   // sonraki için en az bu kadar bekle: işlemci dinlensin (ısınma)
       const t = m.type === 'result' ? cleanText(m.text) : '';
       if (t && live && u.start > lastFinalStart) { $('interim').textContent = t; $('interim').hidden = false; }
       pump();
@@ -691,8 +700,9 @@ function onWorker({ data: m }) {
       if (!u) return failLoad('Hata: ' + m.message);
       console.warn(m.message);
     } else if (u) {
-      // Nemotron'da bir cümle birden çok kişiye bölünebilir (parts); diğer motorlarda ses önceden bölündü
-      for (const x of m.parts || [{ ...u.turns[0], text: m.text }]) {
+      // Nemotron (parts) ve TinyASR'da (words) bir cümle birden çok kişiye bölünebilir; diğer motorlarda ses önceden bölündü
+      const parts = m.parts || (u.turns.length > 1 ? splitWords(m.words, u.turns).map((text, i) => ({ ...u.turns[i], text })) : [{ ...u.turns[0], text: m.text }]);
+      for (const x of parts) {
         const text = cleanText(x.text), dur = x.to - x.from;
         if (!text) continue;
         const spk = diarOn() ? speakers.assign(x.emb, dur) : 0;
@@ -707,7 +717,7 @@ function onWorker({ data: m }) {
 let inflight = null, lastFinalStart = -1, interimAt = 0;
 // Cihaz boştayken, süren konuşmanın o ana kadarki kısmını çevir (ara metin)
 function maybeInterim() {
-  if (!live || !modelReady || busy || queue.length || !seg || state.set.engine !== 'local') return;
+  if (!live || !modelReady || busy || queue.length || !seg || cloudOn() || nemoOn()) return;
   const c = seg.current();
   if (!c || c.audio.length < SR * 1.0 || c.start <= lastFinalStart) return;
   if (performance.now() - interimAt < 700) return;
@@ -733,7 +743,7 @@ async function pump() {
     const t = await spkTurns(u);
     if (inflight !== u) return;   // bu arada çalışan çöktü, cümle kuyrukta
     u.turns = t;
-    if (t.length > 1 && !nemoOn()) {   // her kişinin sesini ayrı çevir
+    if (t.length > 1 && !nemoOn() && !tinyOn()) {   // her kişinin sesini ayrı çevir
       queue.unshift(...t.map((x) => ({ ...u, id: uid(), start: u.start + x.from, end: u.start + x.to, audio: u.audio.slice(Math.round(x.from * SR), Math.round(x.to * SR)), turns: [{ from: 0, to: x.to - x.from, emb: x.emb }] })));
       u = queue.shift(); inflight = u;
     }
@@ -851,14 +861,15 @@ function showModel(extra) {
 let cachedState = null;
 async function checkModels() {
   $('cloudBox').hidden = !cloudOn();
-  $('modelBox').hidden = state.set.engine !== 'local';
+  $('modelBox').hidden = engine() !== 'local';
+  $('tinyHint').hidden = state.set.engine !== 'tiny';
   $('nemoHint').hidden = !nemoOn();
   if (modelReady && readyKey === engineKey()) return;
   modelReady = false; cachedState = null;
   try {
-    if (nemoOn()) {
-      const n = (await (await caches.open('nemotron-v1')).keys()).length;
-      cachedState = n >= 4;
+    if (nemoOn() || tinyOn()) {
+      const n = (await (await caches.open(tinyOn() ? 'tiny-v1' : 'nemotron-v1')).keys()).length;
+      cachedState = n >= (tinyOn() ? 3 : 4);
       if (cachedState) { loadVad(); ensureWorker().catch(() => {}); }
       return showModel();
     }
@@ -875,7 +886,7 @@ async function checkModels() {
 }
 $('dlModels').onclick = () => { loadVad(); ensureWorker().catch(() => {}); };
 
-// Silero konuşma algılayıcı (sayfada çalışır, 0,6 MB model + onnxruntime). Yüklenemezse enerjiye bakılır.
+// Silero konuşma algılayıcı (sayfada çalışır, 2 MB model + onnxruntime). Yüklenemezse enerjiye bakılır.
 const ORT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
 let vadLoad = null;
 function loadVad() {

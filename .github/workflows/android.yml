@@ -65,7 +65,7 @@ jobs:
           for t in "arm64-v8a aarch64-linux-android aarch64-linux-android26" "armeabi-v7a armv7-linux-androideabi armv7a-linux-androideabi26"; do
             set -- $t
             cargo +stable rustc --release --features c-api --crate-type staticlib --target $2 --manifest-path $src/Cargo.toml -- -C target-feature=+neon
-            $ndk/$3-clang -shared -O2 -Wl,-z,max-page-size=16384 -I$src/include android/tinyasr/tiny_jni.c \
+            $ndk/$3-clang -shared -O2 -Wl,--no-undefined -Wl,-z,max-page-size=16384 -I$src/include android/tinyasr/tiny_jni.c \
               $src/target/$2/release/libtinyasr.a -lm -ldl -o android/app/src/main/jniLibs/$1/libtinyjni.so
             $ndk/llvm-strip android/app/src/main/jniLibs/$1/libtinyjni.so
           done
@@ -101,6 +101,17 @@ jobs:
         run: |
           cp android/app/build/outputs/apk/release/app-release.apk Transkript.apk
           ls -lh Transkript.apk
+          # modeller sıkıştırılmadan durmalı (doğrudan okunur), köprü kütüphanesi iki mimaride de olmalı
+          unzip -v Transkript.apk > /tmp/icerik.txt
+          for x in assets/tiny-tr.tzf assets/silero_vad.onnx assets/speaker.onnx; do grep -E "Stored .* $x$" /tmp/icerik.txt; done
+          for a in arm64-v8a armeabi-v7a; do
+            grep "lib/$a/libtinyjni.so" /tmp/icerik.txt
+            unzip -qo Transkript.apk "lib/$a/libtinyjni.so" -d /tmp/apk
+            readelf -Wd /tmp/apk/lib/$a/libtinyjni.so | grep NEEDED
+            test "$(readelf -Ws --dyn-syms /tmp/apk/lib/$a/libtinyjni.so | grep -c 'Java_com_kifa_transkript_Tiny_\(load\|free\|decode\)$')" = 3
+          done
+          sha256sum Transkript.apk
+          "$(ls -d $ANDROID_HOME/build-tools/* | tail -1)/apksigner" verify --print-certs Transkript.apk | grep SHA-256
 
       - uses: actions/upload-artifact@v4
         with:

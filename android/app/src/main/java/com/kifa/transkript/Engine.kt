@@ -42,14 +42,14 @@ private const val PRE = SR * 2 / 5     // konuşma başından önce modele veril
 class Settings(
     val model: String, val lang: String, val diar: Boolean,
     val cloud: Boolean = false, val url: String = "", val code: String = "",
-    val nemo: Boolean = false,
+    val nemo: Boolean = false, val tiny: Boolean = false,
 ) {
     fun same(o: Settings?) = o != null && o.model == model && o.lang == lang && o.diar == diar && o.cloud == cloud &&
-        o.url == url && o.code == code && o.nemo == nemo
+        o.url == url && o.code == code && o.nemo == nemo && o.tiny == tiny
 }
 
 /**
- * Kayıt → konuşma algılama (Silero VAD) → Whisper (sherpa-onnx) → konuşmacı ses izi.
+ * Kayıt → konuşma algılama (Silero VAD) → TinyASR / Whisper / Nemotron / bulut → konuşmacı ses izi.
  * İki iş parçacığı: biri mikrofonu okuyup cümleleri ayırır, diğeri modelleri çalıştırır.
  * Sonuçlar ana iş parçacığına [Listener] ile bildirilir.
  */
@@ -79,6 +79,7 @@ object Engine {
     @Volatile private var vad: Vad? = null
     private var extractor: SpeakerEmbeddingExtractor? = null
     private var loadedKey = ""
+    private var tinyOpen = false
 
     /** end = true: konuşma bitti (Nemotron'da cümleyi kapat), samples boş. */
     private class Job(val samples: FloatArray, val session: Int, val end: Boolean = false)
@@ -156,7 +157,9 @@ object Engine {
         val threads = min(4, max(1, Runtime.getRuntime().availableProcessors() / 2))
         // kullanılmayan büyük modeli bellekten bırak (ikisi birden telefonu zorlar)
         if (!s.nemo && online != null) { online?.release(); online = null }
-        if ((s.nemo || s.cloud) && recognizer != null) { recognizer?.release(); recognizer = null; loadedKey = "" }
+        if ((s.nemo || s.cloud || s.tiny) && recognizer != null) { recognizer?.release(); recognizer = null; loadedKey = "" }
+        if (s.tiny) { status("TinyASR modeli yükleniyor…"); Tiny.open(ctx.assets) } else if (tinyOpen) Tiny.close()   // tinyOpen: motor hiç seçilmediyse kütüphanesi yüklenmesin
+        tinyOpen = s.tiny
         if (s.nemo && online == null) {
             status("NVIDIA Nemotron modeli yükleniyor…")
             online = OnlineRecognizer(
@@ -186,7 +189,7 @@ object Engine {
                 ),
             )
         }
-        if (!s.cloud && !s.nemo && (recognizer == null || loadedKey != key)) {
+        if (!s.cloud && !s.nemo && !s.tiny && (recognizer == null || loadedKey != key)) {
             recognizer?.release(); recognizer = null; modelReady = false
             status("Model yükleniyor…")
             val cfg = OfflineRecognizerConfig(
@@ -212,7 +215,7 @@ object Engine {
                 ctx.assets,
                 VadModelConfig(
                     sileroVadModelConfig = SileroVadModelConfig(
-                        model = Models.VAD_ASSET, threshold = 0.5f,
+                        model = Models.VAD_ASSET, threshold = 0.3f,   // 0,5 uzaktaki konuşmayı sessizlik sayabiliyor
                         minSilenceDuration = 0.5f, minSpeechDuration = 0.25f,
                         windowSize = 512, maxSpeechDuration = 14f,
                     ),
@@ -228,9 +231,10 @@ object Engine {
 
     @Volatile private var active: Settings? = null
 
-    private fun transcribe(samples: FloatArray): String {
+    private fun transcribe(samples: FloatArray, live: Boolean = false): String {
         val s = active
         if (s != null && s.cloud) return Cloud.transcribe(s, samples)
+        if (s != null && s.tiny) return Tiny.words(samples, live).joinToString(" ") { it.t }
         val r = recognizer ?: return ""
         val st = r.createStream()
         st.acceptWaveform(samples, SR)
@@ -297,8 +301,12 @@ object Engine {
                 try {
                     val t0 = SystemClock.elapsedRealtime()
                     val dur = job.samples.size / SR.toFloat()
-                    for (p in split(s, job.samples)) {   // her kişinin sesini ayrı çevir
-                        val text = transcribeRetry(job.samples.copyOfRange((p.from * SR).toInt(), min(job.samples.size, (p.to * SR).toInt())))
+                    val parts = split(s, job.samples)
+                    // TinyASR cümleyi bütün çevirir, sözcükler zamanına göre kişilere dağıtılır (parça parça çevirmek
+                    // uzak seste hatayı ikiye katlıyordu); diğerlerinde sözcük zamanı yok, her kişinin sesi ayrı çevrilir
+                    val texts = if (s.tiny) splitWords(Tiny.words(job.samples, false), parts) else null
+                    parts.forEachIndexed { i, p ->
+                        val text = texts?.get(i) ?: transcribeRetry(job.samples.copyOfRange((p.from * SR).toInt(), min(job.samples.size, (p.to * SR).toInt())))
                         post {
                             listener?.onInterim(null)
                             listener?.onText(text, p.emb, p.to - p.from, job.session)
@@ -338,7 +346,7 @@ object Engine {
                 if (snap != null) {
                     lastInterim = now
                     try {
-                        val t = cleanText(transcribe(snap))
+                        val t = cleanText(transcribe(snap, live = true))
                         if (t.isNotEmpty() && finals.isEmpty()) post { listener?.onInterim(t) }
                     } catch (e: Throwable) { Log.e(TAG, "interim", e) }
                     // ara metin her seferinde baştan çevrilir: işlemci en az yarı zamanda dinlensin (ısınma)
